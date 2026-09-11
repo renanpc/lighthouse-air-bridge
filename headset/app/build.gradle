@@ -1,0 +1,61 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.pimax.lighthousebridge"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.pimax.lighthousebridge"
+        minSdk 26
+        targetSdk 29
+        versionCode 11
+        versionName "0.5.3-test4"
+
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+        externalNativeBuild {
+            cmake {
+                def repoRoot = rootProject.projectDir.parentFile
+                arguments "-DLIBSURVIVE_SOURCE_DIR=${new File(repoRoot, 'third_party/libsurvive').absolutePath.replace('\\', '/')}"
+            }
+        }
+    }
+
+    signingConfigs {
+        debug {
+            enableV1Signing = true
+            enableV2Signing = true
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file("src/main/cpp/CMakeLists.txt")
+            version "3.22.1"
+        }
+    }
+}

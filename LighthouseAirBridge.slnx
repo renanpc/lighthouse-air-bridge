@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/PimaxBridge.Desktop/PimaxBridge.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/PimaxBridge.Desktop.SmokeTests/PimaxBridge.Desktop.SmokeTests.csproj" />
+  </Folder>
+</Solution>

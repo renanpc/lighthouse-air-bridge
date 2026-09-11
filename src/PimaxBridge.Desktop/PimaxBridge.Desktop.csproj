@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>PimaxLighthouseBridge</AssemblyName>
+    <RootNamespace>PimaxBridge.Desktop</RootNamespace>
+    <Version>0.5.2</Version>
+    <AssemblyVersion>0.5.2.0</AssemblyVersion>
+    <FileVersion>0.5.2.0</FileVersion>
+    <ApplicationIcon />
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Include="..\..\headset\app\build\outputs\apk\debug\app-debug.apk"
+             Link="Headset\PimaxLighthouseBridge.apk"
+             Condition="Exists('..\..\headset\app\build\outputs\apk\debug\app-debug.apk')"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\README.md"
+             Link="README.md"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\headset\airlink-agent\libpimax_lighthouse_airlink_agent.so"
+             Link="Headset\libpimax_lighthouse_airlink_agent.so"
+             Condition="Exists('..\..\headset\airlink-agent\libpimax_lighthouse_airlink_agent.so')"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
