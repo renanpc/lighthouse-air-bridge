@@ -29,3 +29,4 @@ graphify-out/
 third_party/libsurvive/attic/dave/AffineSolve
 third_party/libsurvive/attic/dave/dclapack_test
 third_party/libsurvive/tools/avr_codegen/test.elf
+*graphify*
