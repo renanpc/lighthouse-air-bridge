@@ -79,7 +79,7 @@
                             <StackPanel>
                                 <TextBlock Text="Lighthouse hardware" FontSize="20" FontWeight="SemiBold" />
                                 <TextBlock Margin="0,8,0,16" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
-                                           Text="Install the headset companion, start the faceplate, then approve the three USB access prompts inside the headset. Stop always restores the normal USB route." />
+                                           Text="The desktop automatically restores the bundled companion if a battery reboot removes it. Start the faceplate, then approve the three USB access prompts inside the headset. Stop releases the USB devices and verifies restoration of the normal Pimax route." />
                                 <WrapPanel>
                                     <Button x:Name="InstallCompanionButton" Content="Install or update headset companion" Click="InstallCompanionClicked" />
                                     <Button x:Name="StartBridgeButton" Style="{StaticResource PrimaryButton}" Content="Start Lighthouse hardware" Click="StartBridgeClicked" Margin="8,0,0,0" />

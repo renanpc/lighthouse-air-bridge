@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../../headset/airlink-agent/airlink_bridge_agent.c"
 
 static void near(double actual,double expected,double tolerance) {
@@ -144,8 +145,143 @@ static void test_injection(void) {
     assert(!memcmp(&h,&head_fixture,sizeof(h)));
     puts("PASS state field layout, stock isolation, timestamp independence, dropout, original HMD passthrough and nonblocking observer");
 }
+static void test_position_only(void) {
+    memset(&fixture,0x5a,sizeof(fixture));
+    const float q[4]={0,0,0,1};
+    uint64_t ts=123456789000ull;
+    int32_t connection=2;
+    memcpy(fixture.bytes,q,sizeof(q));
+    memcpy(fixture.bytes+0x38,&ts,8);
+    memcpy(fixture.bytes+0x88,&connection,4);
+    fixture.bytes[0x8c]=1;
+    g_test_mode=15;
+    g_test_deadline_ns=boot_ns()+30000000000ull;
+    g_alignment=(TrackingAlignment){.q={1,0,0,0},.t={.5,1,2},.valid=1};
+    g_filters[1].pose=sample(0,1);
+    g_filters[1].pose.p[1]=2;
+    g_filters[1].pose.p[2]=3;
+    g_filters[1].pose.published_ns=boot_ns();
+    ControllerState out=hooked_controller_state(0,0), expected=fixture;
+    near(state_float(out,0x10),1.5,1e-6);
+    near(state_float(out,0x14),4,1e-6);
+    near(state_float(out,0x18),0,1e-6);
+    memcpy(expected.bytes+0x10,out.bytes+0x10,12);
+    assert(!memcmp(&out,&expected,sizeof(out)));
+    /* All non-position bytes, including input and prediction/timing fields,
+       are preserved, even when their values are unknown to this experiment. */
+    pthread_mutex_lock(&g_pose_lock);
+    out=hooked_controller_state(0,0);
+    pthread_mutex_unlock(&g_pose_lock);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    out=hooked_controller_state(-1,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    g_alignment.valid=0;
+    out=hooked_controller_state(0,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    g_alignment.valid=1;
+    g_filters[1].pose.published_ns=boot_ns()-200000000ull;
+    out=hooked_controller_state(0,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    g_filters[1].pose.published_ns=boot_ns();
+    memset(fixture.bytes+0x38,0,8);
+    out=hooked_controller_state(0,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    memcpy(fixture.bytes+0x38,&ts,8);
+    fixture.bytes[0x8c]=0;
+    out=hooked_controller_state(0,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    fixture.bytes[0x8c]=1;
+    connection=0;memcpy(fixture.bytes+0x88,&connection,4);
+    out=hooked_controller_state(0,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    connection=2;memcpy(fixture.bytes+0x88,&connection,4);
+    g_test_deadline_ns=boot_ns()-1;
+    out=hooked_controller_state(0,0);
+    assert(!memcmp(&out,&fixture,sizeof(out)));
+    assert(current_test_mode()==0);
+    g_test_deadline_ns=boot_ns()+30000000000ull;
+    head_fixture.pose_timestamp_ns++;
+    HeadPoseState h=observe_head_pose(10);
+    assert(!memcmp(&h,&head_fixture,sizeof(h)));
+    puts("PASS position-only byte boundary, no blocking, missing/stale state, lease expiry and HMD passthrough");
+}
+static void test_native_offset(void) {
+    memset(&fixture,0x5a,sizeof(fixture));
+    const float q[4]={0,0,0,1}, position[3]={1,1.3f,-.9f};
+    uint64_t ts=123456789000ull;
+    int32_t connection=2;
+    memcpy(fixture.bytes,q,sizeof(q));
+    memcpy(fixture.bytes+0x10,position,sizeof(position));
+    memcpy(fixture.bytes+0x38,&ts,8);
+    memcpy(fixture.bytes+0x88,&connection,4);
+    fixture.bytes[0x8c]=1;
+    g_test_mode=16;
+    g_test_deadline_ns=boot_ns()+30000000000ull;
+    memset(g_filters,0,sizeof(g_filters));
+    memset(&g_alignment,0,sizeof(g_alignment));
+    g_room=(RoomTransform){.center_x=100,.floor_offset=100,.enabled=1};
+    ControllerState expected=fixture;
+    float y=position[1]+.25f;
+    memcpy(expected.bytes+0x14,&y,4);
+    pthread_mutex_lock(&g_pose_lock);
+    for (int handle=0;handle<2;++handle) {
+        ControllerState out=hooked_controller_state(handle,17);
+        assert(!memcmp(&out,&expected,sizeof(out)));
+        out=hooked_controller_state(handle,17);
+        assert(!memcmp(&out,&expected,sizeof(out))); /* not cumulative */
+    }
+    pthread_mutex_unlock(&g_pose_lock);
+    for (int handle=-1;handle<=2;handle+=3) {
+        ControllerState out=hooked_controller_state(handle,0);
+        assert(!memcmp(&out,&fixture,sizeof(out)));
+    }
+    ControllerState valid=fixture;
+    for (int invalid=0;invalid<6;++invalid) {
+        fixture=valid;
+        if (invalid==0) memset(fixture.bytes+0x38,0,8);
+        if (invalid==1) fixture.bytes[0x8c]=0;
+        if (invalid==2) memset(fixture.bytes+0x88,0,4);
+        if (invalid==3) memset(fixture.bytes,0,16);
+        if (invalid>=4) {
+            float bad=invalid==4?NAN:INFINITY;
+            memcpy(fixture.bytes+0x14,&bad,4);
+        }
+        ControllerState out=hooked_controller_state(0,0);
+        assert(!memcmp(&out,&fixture,sizeof(out)));
+    }
+    fixture=valid;
+    HeadPoseState head=observe_head_pose(10);
+    assert(!memcmp(&head,&head_fixture,sizeof(head)));
+    g_test_deadline_ns=boot_ns()-1;
+    ControllerState expired=hooked_controller_state(0,0);
+    assert(current_test_mode()==0 && !memcmp(&expired,&fixture,sizeof(expired)));
+    g_room=(RoomTransform){0};
+    puts("PASS native offset exactly +25cm Y only, both handles, no accumulation, no Lighthouse/room/lock dependency, invalid-state rejection, HMD passthrough and expiry");
+}
+static void test_handle_restore(void) {
+    int left=7,right=9;
+    g_left_handle=&left;g_right_handle=&right;
+    g_stock_left=0;g_stock_right=1;
+    g_test_mode=0;
+    update_controller_handles();
+    assert(left==7 && right==9); /* never pin native handles in passthrough */
+    set_controller_handle(1,1);
+    set_controller_handle(2,1);
+    assert(left==0 && right==1);
+    update_controller_handles();
+    assert(left==7 && right==9);
+    left=5;right=6;
+    update_controller_handles();
+    assert(left==5 && right==6); /* restore once, then relinquish ownership */
+    g_test_mode=16;
+    g_test_deadline_ns=boot_ns()+30000000000ull;
+    update_controller_handles();
+    assert(left==5 && right==6); /* native-offset mode never forces handles */
+    g_left_handle=g_right_handle=NULL;
+    puts("PASS native handle passthrough and one-time restoration");
+}
 int main(void) {
-    test_filter();test_spaces();test_injection();
+    test_filter();test_spaces();test_injection();test_position_only();test_native_offset();test_handle_restore();
     puts("All native tracking tests passed.");
     return 0;
 }

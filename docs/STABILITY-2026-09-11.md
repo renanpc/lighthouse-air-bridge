@@ -591,3 +591,514 @@ with tests for reversed receiver enumeration and unknown models, before treating
 this session's physical left/right mapping as durable. The user has deferred
 tracking-variation assessment pending confirmed optical coverage. HMD/controller
 world registration and safe Pimax/OpenXR input integration remain unvalidated.
+
+## Repository continuation — test5 hand identity and bounded positioning
+
+All new changes are in `D:\Code\lighthouse-air-bridge`. Companion test5
+(`0.5.3-test5`, versionCode 12) was built and installed on September 11. The
+previous test3 APK is preserved under `test-artifacts/before-test5/`, and the
+headset's saved calibration is backed up as `files/libsurvive-config.before-test5.json`.
+The old reader acknowledged a graceful stop before replacement. Airlink stayed
+in PID 10234; the new companion is PID 14187. Startup locked three saved stations.
+
+The same model-subtype routing function now serves both poses and inputs.
+Discovery order actually reversed on installation: left was WM1 with subtype 5
+and right WM0 with subtype 4. After a subsequent physical sleep/wake, the same
+controller serials appeared as left WM0/right WM1 and retained their physical
+source 1/source 2 assignments. Native USB count returned to three, lifetime
+adoptions rose from three to six, `poll=0`, and all three sources were fresh.
+This is a bounded observed reconnection, not long-term sleep/wake validation.
+
+The first four-second input capture contained no samples because the headset
+had slept; it is not a reader or tracking quality result. The next awake capture
+(`test5-awake-inputs.json`) had 504 left poses, 658 right poses, 1,901 HMD poses,
+and input frames for both hands reporting connected=1. Batteries were 33 and
+28 in the bridge stream. This validates the previously staged radio-state fix
+on live data, not Pimax EVO battery display or complete OpenXR input handling.
+No controlled stationary/noise claim is made from this capture.
+
+Native verification passed on the headset in isolated executables:
+
+- Ten USB lifecycle/radio fault-injection cases.
+- Physical hand routing under reversed/repeated discovery, pending/unknown
+  models, non-controller objects and null input.
+- Existing tracking math and state tests, plus position-only byte preservation,
+  missing/stale native state, lock contention, lease expiry, HMD passthrough and
+  restoration of native handles only when the adapter had overridden them.
+
+The initial new position test asserted exact floating-point zero after a
+rotation and failed in the isolated test executable. Using numeric tolerance
+for position while retaining byte-exact checks for every other field passed.
+No companion or Airlink process was crashed by that test. Builds also exposed
+missing test compile declarations (`stdlib.h`, Android platform define), which
+are fixed in the repository's native test build script. Six desktop Python
+tests passed for diagnostic preconditions, hook stacking refusal and cleanup
+after an Airlink PID change, plus attachment receipt invalidation on restart,
+reboot or a different adapter binary.
+
+### Passthrough and first mode 15 window
+
+Mode 15 replaces only controller position bytes in a usable original native
+state, retaining HMD output, controller orientation, timestamps, motion fields
+and inputs. It requires a short device-boottime lease and returns to mode 0 on
+expiry. Missing mode files now default to 0. Passthrough no longer continuously
+overwrites Pimax's live handle values with remembered handles. Mode 15 has no
+handle override or synthetic controller state. The test is deliberately narrow;
+independent Index state and stock-input isolation remain unresolved.
+
+The diagnostic build was attached once in mode 0 after checking the known
+Airlink APK version/hash. Since Airlink runs under the system UID, neither
+shell nor companion `run-as` could read its maps. The diagnostic instead checks
+the actual import slots in-process and refuses to overwrite an existing hook;
+its ready log includes its loaded library filename. The user confirmed an
+animated, responsive image after this attachment.
+
+First position window: host UTC 15:16:31, device log 08:16:34–08:16:54 (the
+device wall clock differs; lease timing uses uptime). It returned to mode 0,
+Airlink PID 10234 unchanged. HMD registration completed at 08:16:35.270 with 487
+samples and translation approximately (-0.530, -3.168, 0.012) m. This is a computed
+transform only, not established physical alignment.
+
+Both native controller slots were called about 12,786 times during the window,
+but `applied=0` throughout. With stock controllers off, native connection was 1,
+validity byte was 1, and each native timestamp stayed constant. Mode 15 requires
+connection 2, so it passed those states through unchanged. Fresh filtered Index
+poses existed throughout. This window does not validate controller positioning;
+it demonstrates the missing native state prerequisite with stock controllers off.
+
+Artifacts: `airlink-attach-20260911T151546.326491Z/` and
+`airlink-position-20260911T151631.648045Z/` under `test-artifacts/`.
+Next repeat with stationary stock controllers providing valid native states,
+then compare Index position and rendering. Do not call that Index-only support.
+
+The user subsequently confirmed the first window remained animated/responsive
+and turned on the stock controllers, leaving them stationary. The next attempt
+at 15:19:58 UTC did not activate mode 15: Android had rotated away the startup
+acknowledgement, so the original log-only preflight refused to proceed. The
+tool now persists a confirmed attachment receipt bound to endpoint, binary hash,
+kernel boot ID, PID and process start tick. This session's receipt was recorded
+from the retained successful attach log and continuously observed same process;
+future attaches write it automatically after acknowledgement. Native maps are
+still not readable. No reattachment/restart was required.
+
+Second active window: `airlink-position-20260911T152141.767438Z/`. Native
+controller connection was now 2 with advancing timestamps for both hands.
+Registration completed at device 08:21:48.755 with 469 samples and translation
+approximately (-0.490, -2.908, 0.911) m. The last one-second heartbeat recorded
+8,891 left and 8,887 right position substitutions. The script then returned to
+mode 0; Airlink 10234 and companion 14187 were unchanged, all three pose sources
+fresh, native USB count three/adoptions six, stream drops zero. These are
+confirmed position writes. The user confirmed rendering remained responsive,
+but controller models stayed still or followed the stock controllers, in Pimax
+Home streamed from the PC. Positioning therefore failed this visual test; the
+observed stability is limited to this bounded position-only window.
+
+Native disassembly verifies that `TrackerService::threadLoop` passes the returned
+state to `UploadControlDof`, whose constructor consumes XYZ at the modified
+offsets and whose serializer includes the position vector. A separate read-only
+upload-constructor probe has been built and its exact forwarding test passed on
+Android. See [AIRLINK-UPLOAD-BOUNDARY.md](AIRLINK-UPLOAD-BOUNDARY.md). Its initial
+attach attempt did not proceed because the headset was asleep; the mode remained
+0. Awaiting a fresh awake/streaming baseline before that probe is attached.
+
+### Upload probe attached; headset went offline before position repeat
+
+At host UTC 15:46:09, with the user's responsive Airlink baseline, the upload
+probe was attached to the same Airlink PID 10234 in mode 0. Companion 14187 had
+three native USB devices/adoptions nine, fresh poses, and zero stream drops.
+`PimaxLHUpload` confirmed successful attachment and logged both constructor
+inputs and encoded XYZ. The user then confirmed that the image remained
+responsive. Later read-only log retrieval showed both hands still producing
+upload records at about 38 seconds after probe activation; these were stock
+positions because the position override was off.
+
+At host UTC 15:46:58, the attempt to rearm upload logging failed at its first
+preflight property read with `adb: device offline`. No rearm or new mode 15
+window was started. The user then reported that the headset had turned off.
+The mode was last confirmed as 0 before the disconnect; its current value could
+not be read. The read-only constructor hook was loaded, so it cannot be excluded
+as a contributor without further evidence. No cause has been established.
+
+Artifacts: `airlink-probe-20260911T154609.459310Z/` and
+`airlink-probe-20260911T154658.744200Z/`. The latter's before/after snapshots
+contain empty strings because the original snapshot helper suppressed nonzero
+ADB exits. The helper now preserves those failures as explicit error objects,
+with a regression test. The saved log ends before the power-off and is not
+evidence that no later crash occurred.
+
+Testing is paused. After power/wake recovery, inspect boot ID/uptime, boot reason,
+battery/power state and available crash/DropBox logs before attaching anything
+again. Distinguish a full reboot from sleep, loss of Wi-Fi, or an Airlink-only
+restart. If the original process survived, unload the diagnostic hooks with a
+clean Airlink stop before establishing the next visual baseline.
+
+### Power recovery and cold-boot faceplate initialization
+
+At approximately host UTC 15:50–15:53, the recovered headset had kernel boot ID
+`39a0f2ee-b8cd-478b-92cd-5c8fc4414a18`, different from the preceding session's
+`390d0aaf-daa9-4b9b-b0ce-1ff575c93845`. Initial uptime was about 79 seconds;
+Airlink was PID 3616 and the companion PID 4166. This establishes a full reboot,
+so hooks in the old Airlink PID 10234 did not survive. Mode was 0. The user
+confirmed the new Airlink image was animated and responsive.
+
+The boot-reason properties reported `shutdown,userrequested`. The user thinks
+the shutdown happened by itself and replaced the battery before turning the
+headset back on. The reason label does not establish the initiating actor, and
+the replacement battery's 99–100% charge, external charging and 27–27.2 C
+temperature cannot establish the previous battery's condition. The available
+crash buffer and DropBox were empty; `/sys/fs/pstore` and `/proc/last_kmsg` were
+absent. There is no captured evidence establishing the shutdown cause or
+excluding the loaded upload probe as a contributor.
+
+The companion was running but had zero Lighthouse USB devices and zero poses.
+Android USB enumeration contained only the eye tracker, so this was not merely
+missing bridge permission. After announcing a deliberate stream interruption,
+the recovery command set mode 0 and stopped Airlink; absence of its PID was
+checked before sending the companion's cold-boot `prepare` command. By 15:54,
+both Watchman receivers and the LHR device were open and adopted, native USB
+count was three, `poll=0`, and HMD poses were fresh. Both Index controllers had
+not yet sent poses and need waking. Airlink appeared under new PID 4576 after
+preparation; process presence is not a reconnected/visual validation. No
+diagnostic library was attached during these recovery checks.
+
+Artifacts: `airlink-status-20260911T155242.713918Z/`,
+`airlink-recover-20260911T155345.799749Z/` and
+`airlink-status-20260911T155359.870948Z/` under `test-artifacts/`.
+
+### Test5 restoration before the post-reboot position repeat
+
+At 15:55 UTC the user confirmed responsive Airlink, awake Index controllers and
+stationary stock controllers. Poses were fresh, but status lacked test5's model
+identity field. Package Manager reported test3/versionCode 10, and the installed
+APK hash matched the saved test3 backup exactly
+(`64370f2d0b236f653ac4ac16c73cb04aa8caf028af8060db6711c2237d2d4928`).
+Why the previously installed test5 was no longer present is not established;
+do not treat test5 persistence across reboot as verified.
+
+The reader acknowledged a graceful stop. Calibration was copied to
+`files/libsurvive-config.before-test5-reinstall-20260911.json`, then the verified
+repository test5 APK was installed with replacement (no data clear/uninstall):
+SHA-256 `7af22fe16085806f3c00ab4c584a06d364f5e5274604feb5bd97c8120931008a`.
+Package Manager then confirmed versionCode 12 / `0.5.3-test5`. Original and
+backup calibration hashes matched after restart. Companion PID 4932 adopted
+all three devices, with fresh poses and correct identities: left WM1 /
+LHR-C0E1EE14 subtype 5, right WM0 / LHR-84F50445 subtype 4. Airlink remained
+PID 4576. No global Lighthouse-route change was made during this reinstall.
+
+At 15:56:27 the same verified position adapter was attached in mode 0, followed
+by the separate read-only upload probe at 15:56:29. Native logs confirmed probe
+activation and records for both hands. This is attachment/logging evidence,
+not a visual stability or positioning result. The position window is awaiting
+the user's post-attachment responsive-image confirmation.
+
+Artifacts: `airlink-status-20260911T155510.033963Z/`,
+`airlink-status-20260911T155607.232990Z/`,
+`airlink-attach-20260911T155627.394779Z/` and
+`airlink-probe-20260911T155629.824236Z/`.
+
+### Upload-boundary position windows after recovery
+
+The user confirmed the post-attachment image was responsive. A continuous host
+log capture was started before rearming the read-only probe and beginning each
+position window. This preserves the full diagnostic interval despite rapid
+device log rotation; each host log reader was stopped when its window ended.
+
+First window (`airlink-position-20260911T155742.829513Z/`, 20 seconds): both
+native controller states had connection 2, valid byte 1 and advancing timestamps.
+All three Lighthouse streams remained fresh, but the stationary registration
+kept resetting, with alignment=0. The last heartbeat showed 11,261 calls per
+hand and zero position substitutions. Mode returned to 0. The user confirmed
+responsive rendering. This is not a position-upload acceptance test because no
+replacement was made. Continuous log:
+`airlink-upload-live-20260911T155741.156Z/upload-live.log`.
+
+Second window (`airlink-position-20260911T155921.411908Z/`, 30 seconds): the user
+was asked to hold their head/controllers still until registration was confirmed.
+At device 08:59:24.142, registration completed with 483 samples and translation
+(-0.596, -2.886, 0.382) m. The user was then prompted to move the Index controllers.
+The final active heartbeat recorded 17,415 left / 17,407 right substitutions.
+Upload records now show substituted positions and corresponding encoded XYZ,
+not merely increments in the controller hook's counters. For example, the left
+upload at 08:59:28.070 was (-0.4739, -2.3979, -0.0815), encoded as
+(b795, c0cc, ad37). Both hands' upload positions varied during the movement
+portion. After lease expiry, upload positions returned to approximately
+(-0.1555, 1.3131, -0.9635) left and (-0.0050, 1.3115, -0.9491) right, and mode 0
+was confirmed. Airlink PID 4576 and companion PID 4932 remained unchanged;
+three native devices, fresh poses and zero stream drops were retained.
+
+This verifies that replacement XYZ reaches the constructor's encoded-vector
+boundary. It does not verify transmission, PC acceptance, visible Index motion,
+or correct registration. The large difference in vertical coordinates is a
+coordinate-space/registration concern, not a validated floor correction. The
+user confirmed the second window remained responsive throughout, but the visible
+models stayed with the stationary stock controllers. Thus the replacement
+encoded values did not establish visible Index control. The remaining boundary
+is downstream of the observed constructor: serialization/transmission, PC
+acceptance, or another controller source taking precedence. A large vertical
+offset also remains unresolved, but changing room calibration alone is not yet
+justified as the explanation for unchanged visible models.
+
+Next discriminating check: a small, bounded constant position offset relative
+to the original native stock state (without Lighthouse registration), with
+the same upload logging and untouched HMD/timestamps/inputs. If even that does
+not move the PC model, trace the PC receive/runtime path instead of tuning the
+Lighthouse room transform. This offset test is proposed, not implemented or run.
+Continuous log: `airlink-upload-live-20260911T155919.703Z/upload-live.log`.
+
+### Second shutdown after the dual in-process hooks
+
+A native-only control mode was implemented to add exactly +0.25 m to the native
+stock-controller Y field for a short lease. Unlike mode 15, it has no dependency
+on the Lighthouse reader, HMD registration, room profile or pose mutex. Native
+tests passed on the headset for byte-exact preservation outside Y, both handles,
+non-cumulative output, rejection of missing/invalid native state, unchanged HMD,
+no forced handles and lease expiry. The built-but-unexercised adapter is
+`artifacts/native/libpimax_lighthouse_airlink_offset_test.so`, SHA-256
+`9e010937300d189a26db332cd843b9a6014201fe4d35463bea9c27012030c752`.
+
+After a deliberate Airlink restart, the user confirmed a responsive baseline in
+new PID 6034. At device 09:08:21 the new position adapter attached in mode 0; at
+09:08:23 the same read-only constructor probe attached and logged both native
+stock states. The user then reported that the headset turned off before any
+mode-16 lease was requested. Last confirmed mode was 0. ADB subsequently showed
+the endpoint offline and could not reconnect. Therefore no offset was applied
+and the control experiment was not run.
+
+This is the second full-loss event after the position adapter and constructor
+probe were both loaded in one Airlink process. The first event's shutdown reason
+was `shutdown,userrequested`, without a retained crash. The repetition is enough
+to classify this dual-hook configuration as unsafe for further live use even
+though neither hook deliberately changes data in mode 0. Do not reattach either
+headset-process diagnostic pending a different isolation strategy. The current
+evidence does not identify which hook, their interaction, Airlink's attach-agent
+mechanism, or an unrelated power condition caused the shutdown.
+
+The subsequent boot materially narrows that uncertainty. It used new boot ID
+`f76ec003-c8ee-4550-82c1-f4e43170c564`, and `ro.boot.bootreason`,
+`sys.boot.reason` and the persistent history all reported `reboot,battery`.
+This is direct evidence of a battery/power-path reboot, not an Airlink-process
+crash reason. Current state after boot was 95–97% charge, healthy, no external
+power and approximately 36.5 C; it cannot reveal the connection state or voltage
+at the instant of loss.
+
+DropBox retained a SIGSEGV from `com.pimax.vrguardian:Unity` at device 09:09:49,
+in `libpxrcore.pi.so` `sxrSetPerformanceLevelsInternal` called from
+`releaseResource`. Because it occurred during resource release immediately
+before the battery reboot, it may be a shutdown cleanup failure and is not proof
+that VR Guardian initiated the reboot. Airlink automatically restarted as PID
+2832, the companion package was no longer installed, mode remained 0, and the old hooks could
+not survive the new process/boot. The battery evidence means hook causality is
+not established; the dual-hook path remains retired because it has no safety
+margin and a standard desktop integration path is available.
+
+The PC did not exhibit a matching application crash in the retained window.
+Pimax Home initialized at 17:08:17 local time, created its swapchains, and at
+17:08:30 detected both Pimax Crystal controllers using the Oculus Touch OpenXR
+profile. The overlay continued writing FPS records through 17:08:49. Copies are
+under `test-artifacts/shutdown-after-dual-hook-20260911T160823Z/`.
+
+The desktop app has since been changed so Start no longer monitors Airlink or
+attaches the retired agent. Its build no longer packages that agent. On a secure
+Wi-Fi ADB connection it now detects a missing companion, reinstalls the bundled
+APK, and restores a validated PC-side `libsurvive-config.json` backup when one is
+available. It refreshes that backup after successful hardware startup. This
+recovery path is built and covered by desktop tests but has not yet been
+exercised against the rebooted headset.
+
+The replacement Windows OpenXR layer was first built and tested as an explicit
+layer. Pimax Home's bundled Khronos loader discovered it, negotiated it, created
+an OpenXR instance through the chain, and destroyed that instance cleanly
+without creating a session. Deterministic tests also cover the 768-byte seqlock snapshot,
+freshness rejection, Z-up to Y-up conversion, HMD/controller rigid alignment,
+native passthrough and the bounded constant-offset diagnostic. No persistent or
+system-wide layer registration has been made. Later bounded live activation is
+recorded below; the visible offset result is still pending.
+
+## Third spontaneous full-loss event without bridge code loaded
+
+After the headset hooks had been retired and the companion package was absent,
+the user reported that the headset went dark without touching its battery or
+power connection. It remained off until the user manually booted it. This rules
+out a user-requested shutdown or battery reseat for this event.
+
+The new boot ID is `0821921b-c858-4e89-8c93-6160d3061daf`. Android reports the
+current reason only as `reboot`; the persistent reason history now starts with
+`reboot,8`, followed by the prior `reboot,battery` and older records. Current
+post-boot measurements were 72%, 3.807 V, battery health `good`, 40.2 C and no
+external power. DropBox retained no system-server, system-app, data-app or
+system tombstone crash for this boot. Airlink automatically started as a new PID
+3607; the companion remained uninstalled. The old temporary agent file still
+exists under `/data/local/tmp`, but a reboot/new Airlink process cannot load it
+automatically and no attach command was issued.
+
+This event substantially weakens the hypothesis that either bridge hook caused
+the shutdown. The leading categories are now a battery/contact/power-path fault
+or a Pimax firmware/platform shutdown that leaves no app crash record. The
+headset hooks remain retired because the standard PC OpenXR route is safer, but
+they should no longer be presented as the primary explanation for the power
+losses.
+
+Local binary strings in `PiOpenXR_64.dll` identify `action.cpp:841` calling
+`pvr_getInputState` and controller pose code calling
+`pvr_getTrackedDevicePoseState`. Pimax OpenXR is the active runtime, and Windows
+supports standard API-layer discovery. The next implementation direction is a
+desktop OpenXR layer that overrides application-facing controller action spaces
+and action states from a separate shared-memory producer. This avoids ADB agent
+attachment and modification of the headset's Airlink process. Inspect the next
+boot reason before any further live test; leave Airlink closed initially.
+
+## Windows OpenXR live activation
+
+The first Pimax Home activation failures were caused by the API-layer manifest
+using a bare DLL filename. Pimax Home consequently searched its installation
+directory and the loader reported Win32 error 2. Both manifests now use paths
+relative to the manifest file; explicit and implicit manifests are packaged in
+separate directories to prevent duplicate explicit discovery. The real Pimax
+loader harness verifies the exact loaded DLL path.
+
+A bounded per-user implicit activation then loaded the layer into live Pimax
+Home. It created two instances and seven action spaces without changing any
+poses. Pimax's controller pose actions use null subaction paths but stable names:
+left/right controller grip, aim and palm. The layer now maps all three spaces per
+hand from those pose-action names, and a repeated passthrough run reported three
+left and three right spaces. This is process/log evidence; the user has not yet
+visually validated passthrough after that restart.
+
+The first 25 cm offset window reported zero applications because it began before
+active controller pose calls. Two direct-launch retries used Pimax Home workers
+that Pimax closed when Airlink did not own the session. A subsequent
+connection-driven attempt waited 180 seconds, but no Airlink-owned Pimax Home
+process appeared. Every attempt removed the temporary registry value and
+restored normal Pimax Home. The runner now follows all spawned workers and waits
+for the first real offset/bridge application before beginning the visual timer.
+No visible offset has been claimed.
+
+Further activation tests established that the Airlink Home process is not a
+child of the Pimax EVO UI. `PiPlayService.exe` launches `pi_server.exe`, and
+`pi_server.exe` launches `PimaxHome-Win64-Shipping.exe -RenderOffScreen`.
+Restarting EVO under explicit-layer environment variables therefore did not
+propagate them to Home. Restarting the Pimax runtime under that temporary
+environment successfully produced a new `PiPlayService`/`pi_server` pair, but
+no Airlink Home process was launched during the 300-second operator connection
+window, so the layer and offset were not exercised. The runner restored the
+normal Pimax runtime, left EVO open, removed no persistent environment values,
+and left no layer registry entry. The next attempt requires an explicit
+disconnect/reconnect in EVO after the runner announces that the temporary
+runtime is waiting.
+
+The next coordinated attempt began from Airlink disconnected and restarted the
+actual Pimax runtime under the temporary explicit-layer environment. Reopening
+EVO allowed it to connect to that runtime. The Airlink-owned Home process loaded
+the layer as PID 2072, created seven spaces, and reported three identified left
+plus three identified right controller spaces. The runner held mode 0 until the
+user confirmed that streamed Pimax Home was visible and animated. It then
+enabled a bounded +25 cm Y offset, received a valid controller pose, and recorded
+the first offset application. The user visually confirmed that both virtual
+controller models moved upward. This validates application-facing controller
+position interception in the PC OpenXR path. It does not yet validate Lighthouse
+coordinates, controller orientation, input actions or headset pose replacement.
+After 60 seconds the runner restored the normal Pimax runtime. No persistent
+registry value or environment modification remained.
+
+## Cold-start recovery on 2026-09-14
+
+After the headset and PC had remained off over the weekend, authenticated USB
+ADB was available as serial `bf18c368`, while the saved Wi-Fi endpoint was not
+active. The headset still reported `ro.adb.secure=1` and
+`persist.adb.tcp.port=5555`. Running the normal `adb tcpip 5555` transition over
+USB restored the authenticated endpoint at `192.168.50.242:5555`; serial and
+security checks matched the saved headset.
+
+The companion package was absent. A first reinstall succeeded, but the headset
+rebooted approximately 30 seconds later. The next Package Manager scan reported
+the interrupted companion `base.apk` as invalid and deleted its code path. The
+new boot ID was `73c6de62-94dc-466c-b540-82b8278c72c3`; both retained boot-reason
+properties only reported `reboot`. This is another full device reboot, not an
+ordinary companion-process failure.
+
+With Android reporting AC power, the companion was reinstalled without starting
+the Lighthouse hardware and remained parseable across a 40-second watch. The
+faceplate route was then prepared once. All three devices were adopted with
+their existing USB permissions: two Watchman receivers and `LHR-415F9872`. The
+desktop packet stream connected and received more than 1,600 fresh HMD poses;
+the Index controllers were off, so no controller poses were expected. This is a
+transport/diagnostic pass, not a visual OpenXR test.
+
+Immediately after the faceplate route switch, Android changed from AC-powered to
+no external power. Battery telemetry fell from 38% at roughly 4.2 V to 33% at
+3.41 V within minutes. The bridge was stopped, the desktop app was closed, and
+no OpenXR layer or retired headset-process hook was enabled. Wi-Fi ADB remained
+authenticated and the companion remained installed. Do not restart the
+Lighthouse hardware until Android again reports stable external power; confirm
+the charging cable/power adapter physically before continuing.
+
+On the next manual headset boot, the saved endpoint initially answered ICMP but
+port 5555 did not accept connections and no Android USB interface was visible to
+Windows. Android mDNS later advertised `adb-bf18c368` at the unchanged endpoint
+`192.168.50.242:5555`; reconnecting verified the expected serial, Crystal model,
+RSA security and persistent port. The new boot ID was
+`c9a03244-4ee1-40b0-b8a3-2ceb05bae9a1` and the companion package remained valid.
+
+At 92% battery, a cold-boot faceplate preparation completed without another
+reboot. Both Watchman receivers and the LHR device were adopted with permission
+open, and the desktop packet channel connected. Pose counters remained zero
+with the base stations/controllers not yet confirmed awake. The OpenXR layer was
+not activated; this is a prepared transport baseline awaiting the user's
+Airlink and tracking-hardware startup.
+
+## No-power condition after repeated shutdowns on 2026-09-14
+
+Two bounded Windows OpenXR bridge attempts followed. The first loaded the layer
+but applied zero Lighthouse poses before timing out and restoring the normal
+runtime. During the second runtime restart, Airlink lost Guardian and displayed
+a black screen before the layer reached Pimax Home or applied any replacement.
+The run was aborted and the normal Pimax runtime was restored. User and process
+environment variables were empty and no per-user layer registration remained.
+
+The headset then suffered repeated full power losses and eventually would not
+power on with either removable battery. While it was in that state, Windows
+enumerated no Pimax/Android ADB, Fastboot, Qualcomm QDLoader/EDL, unknown USB, or
+other new USB interface. The saved Wi-Fi endpoint and ADB mDNS record were no
+longer reachable. The desktop publisher was closed, ADB forwarding was absent,
+and the OpenXR layer was disabled before the final no-power condition.
+
+This evidence places the current failure below controller injection and the PC
+OpenXR layer. The leading diagnosis is the Crystal battery-contact, charging, or
+internal power path, with headset firmware/power-management failure secondary.
+Do not attempt an unapproved firmware flash while the headset exposes no
+recovery device. Resume bridge testing only after the headset can remain stable
+in standalone Home with the companion stopped and no Airlink connection.
+
+## Physical power repair and guarded route recovery on 2026-09-21
+
+The user found that the short power cable routed through the headstrap was
+shorting near the battery case and repaired that physical fault. After repair,
+Windows enumerated the Crystal ADB and media interfaces normally with no device
+problem code. Android reported AC power, good battery health, 95% charge, 4.082 V
+and 26.0 C. This makes the cable fault the leading explanation for the earlier
+full power losses and the abrupt loss of external-power telemetry; it does not
+retroactively prove that every black-screen event had the same cause.
+
+Code review also found an independent route-lifecycle defect: the cold-boot
+path called Pimax `pmx_hw` transaction 14 as `enableLightHouse(true)`, while
+Stop only released Android USB handles and never called the matching false
+operation. The desktop text therefore overstated its recovery behavior.
+Companion `0.5.4-test6` / versionCode 13 now persists a restore-required marker
+before entering the vendor service, calls `enableLightHouse(false)` on explicit
+Stop or teardown, retries a pending restoration before a later start, and keeps
+the marker on an uncertain or rejected result. The desktop includes stopped
+packages in its first post-install command and verifies the resulting status
+file instead of assuming restoration.
+
+The updated APK was installed over `0.5.3-test5`; the saved libsurvive
+calibration SHA-256 remained
+`dbf46bc8b3bc152dd0acccfcb2980eff191d25efbdb9b57fd5af3978b33a0a4c`.
+Two bounded normalization calls returned `enableLighthouse(false)=true`, and
+the stopped status recorded `Faceplate route: normal`. A subsequent cold-start
+transport baseline deliberately prepared the route once, adopted both Watchman
+receivers and `LHR-415F9872`, connected the desktop packet stream, and persisted
+`restore-required=true`. Android continued to report AC power, good health, 94%
+charge and 27.5 C afterward. No controller/HMD poses were present because the
+tracking hardware and Airlink session were not yet active. The next live gate
+remains the bounded Windows OpenXR Lighthouse controller-pose test; do not load
+either retired in-headset hook.

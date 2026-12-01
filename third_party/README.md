@@ -30,6 +30,17 @@ Commit: `a45bb163a603ac5ae3499806b151509848b0065c`
 The copied libusb tree is clean relative to upstream. The original `.private`
 folder was not copied.
 
+## OpenXR headers
+
+Path: `third_party/openxr`
+
+Upstream: `https://github.com/KhronosGroup/OpenXR-SDK`
+
+Commit: `f2448a8797c85814aa892efc1ab8707900fbcc78`
+
+Only the generated headers required by the experimental Windows OpenXR layer
+are included, with their Apache-2.0 license. See `openxr/README.md`.
+
 ## Prebuilt Android Libraries
 
 The Android companion currently packages these ARM64 prebuilts from

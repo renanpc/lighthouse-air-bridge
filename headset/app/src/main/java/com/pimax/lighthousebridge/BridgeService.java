@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.Handler;
@@ -25,6 +26,8 @@ public final class BridgeService extends Service implements UsbHardwareControlle
     static final String ACTION_PAIR_RIGHT = "com.pimax.lighthousebridge.PAIR_RIGHT";
     private static final String TAG = "PimaxLHBridge";
     private static final String CHANNEL_ID = "lighthouse_bridge";
+    private static final String ROUTE_PREFERENCES = "lighthouse-route-state";
+    private static final String ROUTE_RESTORE_REQUIRED = "restore-required";
     private static final int NOTIFICATION_ID = 415;
     private static volatile BridgeService instance;
 
@@ -33,6 +36,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
     private PowerManager.WakeLock wakeLock;
     private volatile String routeError = "";
     private volatile boolean routePrepared;
+    private volatile boolean routeRestoreRequired;
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
     private final Runnable statusHeartbeat = new Runnable() {
         @Override
@@ -51,6 +55,10 @@ public final class BridgeService extends Service implements UsbHardwareControlle
     public void onCreate() {
         super.onCreate();
         instance = this;
+        routeRestoreRequired = routePreferences().getBoolean(ROUTE_RESTORE_REQUIRED, false);
+        if (routeRestoreRequired) {
+            routeError = "A previous Lighthouse route switch was not confirmed restored; Stop will normalize it";
+        }
         createNotificationChannel();
     }
 
@@ -58,7 +66,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            stopBridge();
+            stopBridge(true);
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -81,6 +89,14 @@ public final class BridgeService extends Service implements UsbHardwareControlle
 
     private synchronized void startBridge() {
         if (hardware != null) return;
+        if (routeRestoreRequired) {
+            restoreLighthouseRoute(false);
+            if (routeRestoreRequired) {
+                writeStatusFile(statusText());
+                stopSelf();
+                return;
+            }
+        }
         startForeground(NOTIFICATION_ID, buildNotification("Starting faceplate hardware…"));
         PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
         wakeLock = power.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK
@@ -90,7 +106,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
            pmx_hw enableLighthouse(true) here switches the headset's global
            tracking route and tears down an active wireless streaming session.
            The bridge must only consume the devices that Android already exposes. */
-        routeError = "";
+        if (!routeRestoreRequired) routeError = "";
         Log.i(TAG, "Airlink-safe start: leaving Pimax tracking route unchanged");
         packetServer = new PacketStreamServer();
         try {
@@ -106,7 +122,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
         onHardwareStatusChanged();
     }
 
-    private synchronized void stopBridge() {
+    private synchronized void stopBridge(boolean forceRouteRestore) {
         statusHandler.removeCallbacks(statusHeartbeat);
         if (hardware != null) {
             hardware.close();
@@ -116,6 +132,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
             packetServer.close();
             packetServer = null;
         }
+        restoreLighthouseRoute(forceRouteRestore);
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         wakeLock = null;
         onHardwareStatusChanged();
@@ -123,16 +140,60 @@ public final class BridgeService extends Service implements UsbHardwareControlle
     }
 
     private synchronized void prepareLighthouseRoute() {
+        // Persist before entering the vendor service. If the process dies after the
+        // hardware switch but before the reply, the next service run still knows
+        // that it must request the inverse operation.
+        setRouteRestoreRequired(true);
         try {
             routePrepared = PmxHwBridge.enableLighthouse(true);
-            routeError = routePrepared ? "" : "Pimax rejected Lighthouse USB preparation";
+            if (routePrepared) {
+                routeError = "";
+            } else {
+                setRouteRestoreRequired(false);
+                routeError = "Pimax rejected Lighthouse USB preparation";
+            }
             Log.i(TAG, "Cold-boot Lighthouse USB preparation result=" + routePrepared);
         } catch (Exception error) {
             routePrepared = false;
-            routeError = "Could not prepare Lighthouse USB: " + error.getMessage();
+            // The Binder call may have reached the hardware service before the
+            // exception. Keep the durable restore marker until false succeeds.
+            routeError = "Lighthouse USB preparation was uncertain and must be restored: "
+                    + error.getMessage();
             Log.e(TAG, routeError, error);
         }
         onHardwareStatusChanged();
+    }
+
+    private void restoreLighthouseRoute(boolean force) {
+        if (!force && !routePrepared && !routeRestoreRequired) return;
+        try {
+            boolean restored = PmxHwBridge.enableLighthouse(false);
+            if (restored) {
+                routePrepared = false;
+                setRouteRestoreRequired(false);
+                routeError = "";
+                Log.i(TAG, "Normal Pimax USB route restored");
+            } else {
+                setRouteRestoreRequired(true);
+                routeError = "Pimax rejected restoration of the normal USB route";
+                Log.e(TAG, routeError);
+            }
+        } catch (Exception error) {
+            setRouteRestoreRequired(true);
+            routeError = "Could not restore the normal USB route: " + error.getMessage();
+            Log.e(TAG, routeError, error);
+        }
+    }
+
+    private SharedPreferences routePreferences() {
+        return getSharedPreferences(ROUTE_PREFERENCES, MODE_PRIVATE);
+    }
+
+    private void setRouteRestoreRequired(boolean required) {
+        routeRestoreRequired = required;
+        if (!routePreferences().edit().putBoolean(ROUTE_RESTORE_REQUIRED, required).commit()) {
+            Log.e(TAG, "Could not persist Lighthouse route restoration state");
+        }
     }
 
     boolean canPair(String role) {
@@ -143,7 +204,9 @@ public final class BridgeService extends Service implements UsbHardwareControlle
         StringBuilder text = new StringBuilder();
         text.append(routePrepared
                 ? "Faceplate route: prepared after cold boot; reconnect Airlink"
-                : "Faceplate route: unchanged (Airlink-safe)").append('\n');
+                : routeRestoreRequired
+                    ? "Faceplate route: restoration required"
+                    : "Faceplate route: normal").append('\n');
         if (!routeError.isEmpty()) text.append("Route error: ").append(routeError).append('\n');
         text.append(hardware == null ? "Bridge stopped" : hardware.statusText());
         if (packetServer != null) {
@@ -198,7 +261,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
 
     @Override
     public void onDestroy() {
-        stopBridge();
+        stopBridge(false);
         instance = null;
         super.onDestroy();
     }

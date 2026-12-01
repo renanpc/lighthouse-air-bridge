@@ -1,0 +1,10 @@
+{
+  "file_format_version": "1.0.0",
+  "api_layer": {
+    "name": "XR_APILAYER_PIMAX_lighthouse_bridge",
+    "library_path": "./PimaxLighthouseOpenXRLayer.dll",
+    "api_version": "1.0",
+    "implementation_version": "1",
+    "description": "Explicit test layer for Pimax Lighthouse Air Bridge"
+  }
+}

@@ -36,6 +36,7 @@ if (Test-Path -LiteralPath $gradlew) {
 Push-Location $headsetRoot
 try {
     & $gradleCommand --no-daemon ":app:assemble$Configuration"
+    if ($LASTEXITCODE -ne 0) { throw 'Headset build failed.' }
 } finally {
     Pop-Location
 }

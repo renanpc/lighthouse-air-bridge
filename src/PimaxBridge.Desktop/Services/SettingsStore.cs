@@ -17,6 +17,7 @@ public sealed class SettingsStore
 
     public string SettingsPath => Path.Combine(_directory, "settings.json");
     public string RoomProfilePath => Path.Combine(_directory, "room-profile.json");
+    public string CalibrationBackupPath => Path.Combine(_directory, "libsurvive-config.backup.json");
 
     public async Task<BridgeSettings> LoadAsync(CancellationToken cancellationToken = default)
     {

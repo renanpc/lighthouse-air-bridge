@@ -33,3 +33,4 @@ $output = Join-Path $outputDir 'usb_lifecycle_radio_tests'
     $testSource `
     "-L$jniLibs" -lsurvive '-lusb1.0' -llog -lm -ldl `
     -o $output
+if ($LASTEXITCODE -ne 0) { throw 'Native USB tests did not compile.' }

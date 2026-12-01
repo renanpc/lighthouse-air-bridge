@@ -12,14 +12,13 @@ public partial class MainWindow : Window
 {
     private readonly SettingsStore _settingsStore = new();
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly BridgeSharedMemoryPublisher _sharedMemory = new();
     private BridgeSettings _settings = new();
     private AdbService? _adb;
     private BridgePacketClient? _bridgeClient;
     private string? _connectedEndpoint;
     private bool _busy;
     private TrackedPose? _latestHeadsetPose;
-    private CancellationTokenSource? _airlinkMonitor;
-    private Task? _airlinkMonitorTask;
 
     public MainWindow()
     {
@@ -28,8 +27,8 @@ public partial class MainWindow : Window
         Closed += async (_, _) =>
         {
             _lifetime.Cancel();
-            _airlinkMonitor?.Cancel();
             if (_bridgeClient is not null) await _bridgeClient.DisposeAsync();
+            _sharedMemory.Dispose();
         };
     }
 
@@ -41,6 +40,7 @@ public partial class MainWindow : Window
             AdbPathTextBox.Text = _settings.AdbPath;
             WifiEndpointTextBox.Text = _settings.LastWifiEndpoint;
             LoadRoomProfileIntoControls();
+            _sharedMemory.PublishRoomProfile(_settings.RoomProfile);
             _adb = new AdbService(_settings.AdbPath);
             AdbPathTextBox.Text = _adb.AdbPath;
             AppendActivity("Desktop application started.");
@@ -49,6 +49,12 @@ public partial class MainWindow : Window
             if (_settings.PermanentAdbConfigured && !string.IsNullOrWhiteSpace(_settings.LastWifiEndpoint))
             {
                 await ConnectWifiAsync(showFailureDialog: false);
+                if (_connectedEndpoint is not null && Environment.GetCommandLineArgs().Any(
+                        argument => string.Equals(argument, "--auto-start", StringComparison.OrdinalIgnoreCase)))
+                {
+                    AppendActivity("Automatic hardware start requested by the desktop launch command.");
+                    await StartBridgeAsync();
+                }
             }
         }
         catch (Exception exception)
@@ -217,6 +223,15 @@ public partial class MainWindow : Window
                 savedSerial is null
                     ? $"Connected securely to Crystal at {normalizedEndpoint} and saved serial {actualSerial} as trusted."
                     : $"Connected securely to the saved Crystal at {normalizedEndpoint}.");
+            try
+            {
+                await EnsureCompanionAvailableAsync(normalizedEndpoint);
+            }
+            catch (Exception exception)
+            {
+                BridgeHardwareStatusText.Text = $"Connected, but companion recovery failed: {exception.Message}";
+                AppendActivity($"Companion auto-restore failed: {exception.Message}");
+            }
             await RefreshBridgeStateAsync();
         }
         catch (Exception exception)
@@ -246,13 +261,19 @@ public partial class MainWindow : Window
             var apkPath = Path.Combine(AppContext.BaseDirectory, "Headset", "PimaxLighthouseBridge.apk");
             if (await _adb!.IsBridgeCompanionInstalledAsync(endpoint, _lifetime.Token))
             {
-                await _adb.SendBridgeCommandAsync(endpoint, "stop", _lifetime.Token);
-                await Task.Delay(700, _lifetime.Token);
+                if (await _adb.TryBackupBridgeCalibrationAsync(
+                        endpoint, _settingsStore.CalibrationBackupPath, _lifetime.Token))
+                {
+                    AppendActivity("Saved the current Lighthouse calibration before updating the companion.");
+                }
+                await DisconnectBridgeClientAsync();
+                await StopAndVerifyRouteAsync(endpoint);
             }
             AppendActivity("Installing the Lighthouse companion on the headset.");
             await _adb.InstallBridgeCompanionAsync(endpoint, apkPath, _lifetime.Token);
-            BridgeHardwareStatusText.Text = "Headset companion installed. Start the hardware when ready.";
-            AppendActivity("Headset companion installation completed.");
+            await StopAndVerifyRouteAsync(endpoint);
+            BridgeHardwareStatusText.Text = "Headset companion installed; normal Pimax USB route verified. Start the hardware when ready.";
+            AppendActivity("Headset companion installation completed and its USB route was normalized.");
         }
         catch (Exception exception)
         {
@@ -266,7 +287,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void StartBridgeClicked(object sender, RoutedEventArgs e)
+    private async void StartBridgeClicked(object sender, RoutedEventArgs e) => await StartBridgeAsync();
+
+    private async Task StartBridgeAsync()
     {
         try
         {
@@ -275,7 +298,11 @@ public partial class MainWindow : Window
             var endpoint = RequireConnectedEndpoint();
             if (!await _adb!.IsBridgeCompanionInstalledAsync(endpoint, _lifetime.Token))
             {
-                throw new InvalidOperationException("Install the headset companion first.");
+                await EnsureCompanionAvailableAsync(endpoint);
+            }
+            if (!await _adb.IsBridgeCompanionInstalledAsync(endpoint, _lifetime.Token))
+            {
+                throw new InvalidOperationException("The headset companion could not be restored. Use Install or update, then try again.");
             }
 
             await _adb.SendBridgeCommandAsync(endpoint, "start", _lifetime.Token);
@@ -290,13 +317,18 @@ public partial class MainWindow : Window
             }
             await _adb.ForwardBridgeSocketAsync(endpoint, 29752, _lifetime.Token);
             await ConnectPacketClientAsync();
-            StartAirlinkMonitor(endpoint);
             BridgeHardwareStatusText.Text = coldBootPreparation
                 ? "Lighthouse USB was prepared after a cold boot. Reconnect Airlink, then keep both Index controllers awake."
                 : "Starting. Approve any Valve USB access prompts; three devices should become ready.";
             AppendActivity("Started the headset hardware session and connected its private packet stream.");
+            AppendActivity("The retired in-headset Airlink adapter was not attached; OpenXR integration now runs on Windows.");
             await Task.Delay(800, _lifetime.Token);
             await RefreshBridgeStateAsync();
+            if (await _adb.TryBackupBridgeCalibrationAsync(
+                    endpoint, _settingsStore.CalibrationBackupPath, _lifetime.Token))
+            {
+                AppendActivity("Saved a PC-side backup of the Lighthouse calibration.");
+            }
         }
         catch (Exception exception)
         {
@@ -315,17 +347,17 @@ public partial class MainWindow : Window
         {
             SetBusy(true);
             EnsureAdbService();
-            await _adb!.SendBridgeCommandAsync(RequireConnectedEndpoint(), "stop", _lifetime.Token);
-            if (_bridgeClient is not null)
+            var endpoint = RequireConnectedEndpoint();
+            try
             {
-                await _bridgeClient.DisposeAsync();
-                _bridgeClient = null;
+                await StopAndVerifyRouteAsync(endpoint);
             }
-            _airlinkMonitor?.Cancel();
-            _airlinkMonitor = null;
+            finally
+            {
+                await DisconnectBridgeClientAsync();
+            }
             await Task.Delay(700, _lifetime.Token);
-            PacketStreamText.Text = "Packet stream: disconnected";
-            AppendActivity("Stopped the bridge and requested restoration of the normal USB route.");
+            AppendActivity("Stopped the bridge and verified restoration of the normal Pimax USB route.");
             await RefreshBridgeStateAsync();
         }
         catch (Exception exception)
@@ -337,6 +369,29 @@ public partial class MainWindow : Window
         {
             SetBusy(false);
         }
+    }
+
+    private async Task StopAndVerifyRouteAsync(string endpoint)
+    {
+        await _adb!.SendBridgeCommandAsync(endpoint, "stop", _lifetime.Token);
+        await Task.Delay(700, _lifetime.Token);
+        var status = await _adb.ReadBridgeStatusAsync(endpoint, _lifetime.Token);
+        if (!status.StartsWith("Faceplate route: normal", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"The headset did not confirm restoration of its normal USB route. Status: {status.Replace('\n', ' ')}");
+        }
+    }
+
+    private async Task DisconnectBridgeClientAsync()
+    {
+        if (_bridgeClient is not null)
+        {
+            await _bridgeClient.DisposeAsync();
+            _bridgeClient = null;
+        }
+        _sharedMemory.SetConnected(false);
+        PacketStreamText.Text = "Packet stream: disconnected";
     }
 
     private async void RefreshBridgeClicked(object sender, RoutedEventArgs e) => await RefreshBridgeStateAsync();
@@ -402,6 +457,7 @@ public partial class MainWindow : Window
         _bridgeClient = new BridgePacketClient();
         _bridgeClient.StatsChanged += stats => Dispatcher.InvokeAsync(() =>
         {
+            _sharedMemory.SetConnected(stats.Connected);
             var age = stats.LastPacketAt is null
                 ? "no controller reports yet"
                 : $"last report {(DateTimeOffset.Now - stats.LastPacketAt.Value).TotalMilliseconds:0} ms ago";
@@ -412,6 +468,7 @@ public partial class MainWindow : Window
         });
         _bridgeClient.PoseReceived += pose =>
         {
+            _sharedMemory.PublishPose(pose);
             if (pose.Device != TrackedDevice.Headset) return;
             _latestHeadsetPose = pose;
             Dispatcher.InvokeAsync(() =>
@@ -423,50 +480,40 @@ public partial class MainWindow : Window
         };
         _bridgeClient.Disconnected += exception => Dispatcher.InvokeAsync(() =>
         {
+            _sharedMemory.SetConnected(false);
             PacketStreamText.Text = $"Packet stream disconnected: {exception.Message}";
         });
         await _bridgeClient.ConnectAsync(29752, _lifetime.Token);
     }
 
-    private void StartAirlinkMonitor(string endpoint)
+    private async Task EnsureCompanionAvailableAsync(string endpoint)
     {
-        _airlinkMonitor?.Cancel();
-        _airlinkMonitor = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        var token = _airlinkMonitor.Token;
-        _airlinkMonitorTask = Task.Run(async () =>
+        if (_adb is null || await _adb.IsBridgeCompanionInstalledAsync(endpoint, _lifetime.Token))
         {
-            int? attachedProcess = null;
-            while (!token.IsCancellationRequested)
+            if (_adb is not null && await _adb.TryBackupBridgeCalibrationAsync(
+                    endpoint, _settingsStore.CalibrationBackupPath, _lifetime.Token))
             {
-                try
-                {
-                    var process = await _adb!.GetAirlinkProcessIdAsync(endpoint, token);
-                    if (process is not null && process != attachedProcess)
-                    {
-                        var agentPath = Path.Combine(AppContext.BaseDirectory, "Headset", "libpimax_lighthouse_airlink_agent.so");
-                        var result = await _adb.InstallAndAttachAirlinkAgentAsync(
-                            endpoint, agentPath, _settings.RoomProfile, token);
-                        attachedProcess = result.ProcessId;
-                        await Dispatcher.InvokeAsync(() => AppendActivity(
-                            $"Airlink {result.VersionName} adapter attached to process {result.ProcessId}; it activates with the streaming session."));
-                    }
-                    else if (process is null)
-                    {
-                        attachedProcess = null;
-                    }
-                    await Task.Delay(TimeSpan.FromSeconds(5), token);
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch (Exception exception)
-                {
-                    await Dispatcher.InvokeAsync(() => AppendActivity($"Airlink adapter waiting: {exception.Message}"));
-                    await Task.Delay(TimeSpan.FromSeconds(10), token);
-                }
+                AppendActivity("Refreshed the PC-side Lighthouse calibration backup.");
             }
-        }, token);
+            return;
+        }
+
+        var apkPath = Path.Combine(AppContext.BaseDirectory, "Headset", "PimaxLighthouseBridge.apk");
+        if (!File.Exists(apkPath))
+        {
+            BridgeHardwareStatusText.Text = "The companion is missing from the headset and this desktop build has no bundled APK.";
+            AppendActivity("Companion auto-restore was skipped because the bundled APK is missing.");
+            return;
+        }
+
+        AppendActivity("The companion was removed by the headset reboot; reinstalling the bundled copy.");
+        await _adb.InstallBridgeCompanionAsync(endpoint, apkPath, _lifetime.Token);
+        await StopAndVerifyRouteAsync(endpoint);
+        var restored = await _adb.TryRestoreBridgeCalibrationAsync(
+            endpoint, _settingsStore.CalibrationBackupPath, _lifetime.Token);
+        AppendActivity(restored
+            ? "Companion restored with the saved Lighthouse calibration."
+            : "Companion restored; no valid PC-side calibration backup was available.");
     }
 
     private string RequireConnectedEndpoint() =>
@@ -497,6 +544,7 @@ public partial class MainWindow : Window
             _settings.RoomProfile.EyeHeightMeters = eyeHeight;
             _settings.RoomProfile.FloorHeightOffsetMeters = floorOffset;
             _settings.RoomProfile.ModifiedAt = DateTimeOffset.UtcNow;
+            _sharedMemory.PublishRoomProfile(_settings.RoomProfile);
             await _settingsStore.SaveAsync(_settings, _lifetime.Token);
             if (_adb is not null && !string.IsNullOrWhiteSpace(_connectedEndpoint))
             {

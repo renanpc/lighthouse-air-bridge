@@ -101,7 +101,13 @@ static volatile int g_motion_baseline_valid[2];
 static Pose g_frozen_pose[3];
 static volatile int g_frozen_pose_valid[3];
 static volatile int g_attach_started;
-static volatile int g_test_mode = 6;
+static volatile int g_test_mode = 0;
+static uint64_t g_test_deadline_ns;
+static unsigned g_position_calls[2], g_position_applied[2];
+static uint64_t g_position_stock_time[2];
+static int g_position_stock_connection[2], g_position_stock_valid[2];
+static uint32_t g_offset_input_y[2], g_offset_output_y[2];
+static int g_handles_overridden[2];
 
 static uint64_t monotonic_ns(void) {
     struct timespec value;
@@ -115,9 +121,17 @@ static uint64_t boot_ns(void) {
     return (uint64_t)value.tv_sec * 1000000000ull + (uint64_t)value.tv_nsec;
 }
 
+static int current_test_mode(void) {
+    int mode = __atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE);
+    if ((mode == 15 || mode == 16) && boot_ns() >= __atomic_load_n(&g_test_deadline_ns, __ATOMIC_ACQUIRE)) return 0;
+    return mode;
+}
+
+static int uses_head_registration(int mode) { return mode == 14 || mode == 15; }
+
 static HeadPoseState observe_head_pose(float prediction) {
     HeadPoseState stock = g_original_head(prediction);
-    if (__atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE) != 14) return stock;
+    if (!uses_head_registration(current_test_mode())) return stock;
     TrackingPose sample = {.p={stock.px,stock.py,stock.pz},
         .q={stock.qw,stock.qx,stock.qy,stock.qz}, .ticks=1, .published_ns=boot_ns()};
     /* Never wait on the render thread. Copy only; registration runs on the
@@ -138,7 +152,7 @@ static HeadPoseState observe_head_pose(float prediction) {
    A held-still registration avoids mixing differently predicted HMD times.
    Hold the transform afterward; never drag controllers with a noisy head pose. */
 static void update_alignment(uint64_t now) {
-    if (__atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE) != 14 || g_alignment.valid) return;
+    if (!uses_head_registration(current_test_mode()) || g_alignment.valid) return;
     TrackingPose lh = g_filters[3].pose, head = g_observed_head;
     if (!lh.valid || !head.valid || now < head.published_ns || now < lh.published_ns ||
         now-head.published_ns > 50000000ull || now-lh.published_ns > 50000000ull) {
@@ -182,7 +196,7 @@ static int corrected_pose_locked(int source, int mode, uint64_t now, TrackingPos
     *out = g_filters[source].pose;
     if (!out->valid || now < out->published_ns || now-out->published_ns > 150000000ull) return 0;
     tm_zup_to_yup(out);
-    if (mode == 14) {
+    if (uses_head_registration(mode)) {
         if (!g_alignment.valid) return 0;
         tm_apply_alignment(&g_alignment,out);
     } else if (g_room.enabled) {
@@ -307,30 +321,104 @@ static int get_room_pose(int source, Pose *out) {
     return 1;
 }
 
+static void set_controller_handle(int source, int override) {
+    int *slot = source == 1 ? g_left_handle : g_right_handle;
+    int *original = source == 1 ? &g_stock_left : &g_stock_right;
+    if (!slot) return;
+    if (override) {
+        if (!g_handles_overridden[source-1]) *original = __atomic_load_n(slot, __ATOMIC_SEQ_CST);
+        __atomic_store_n(slot, source-1, __ATOMIC_SEQ_CST);
+        g_handles_overridden[source-1] = 1;
+    } else if (g_handles_overridden[source-1]) {
+        __atomic_store_n(slot, *original, __ATOMIC_SEQ_CST);
+        g_handles_overridden[source-1] = 0;
+    }
+}
+
 static void update_controller_handles(void) {
-    int mode = __atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE);
+    int mode = current_test_mode();
+    /* Passthrough and the position diagnostic must not continuously write old
+       handle values over changes made by Pimax's own connection lifecycle. */
+    if (mode == 0 || mode == 15 || mode == 16) {
+        pthread_mutex_lock(&g_pose_lock);
+        set_controller_handle(1, 0);
+        set_controller_handle(2, 0);
+        pthread_mutex_unlock(&g_pose_lock);
+        return;
+    }
     if (mode >= 13 || mode == 0) {
         uint64_t now = boot_ns();
         pthread_mutex_lock(&g_pose_lock);
         for (int source=1;source<=2;++source) {
             TrackingPose ignored;
             if (mode >= 13 && corrected_pose_locked(source,mode,now,&ignored)) g_index_owned[source]=1;
-            int *slot = source==1 ? g_left_handle : g_right_handle;
-            int original = source==1 ? g_stock_left : g_stock_right;
-            if (slot) __atomic_store_n(slot,mode>=13 && g_index_owned[source] ? source-1 : original,__ATOMIC_SEQ_CST);
+            set_controller_handle(source, mode>=13 && g_index_owned[source]);
         }
         pthread_mutex_unlock(&g_pose_lock);
         return;
     }
     Pose ignored;
-    if (g_left_handle) __atomic_store_n(g_left_handle,
-        get_fresh_pose(1, &ignored) ? 0 : g_stock_left, __ATOMIC_SEQ_CST);
-    if (g_right_handle) __atomic_store_n(g_right_handle,
-        get_fresh_pose(2, &ignored) ? 1 : g_stock_right, __ATOMIC_SEQ_CST);
+    int left_fresh = get_fresh_pose(1, &ignored), right_fresh = get_fresh_pose(2, &ignored);
+    pthread_mutex_lock(&g_pose_lock);
+    set_controller_handle(1, left_fresh);
+    set_controller_handle(2, right_fresh);
+    pthread_mutex_unlock(&g_pose_lock);
+}
+
+static ControllerState position_only_state(ControllerState stock, int handle, int mode) {
+    if (handle < 0 || handle > 1) return stock;
+    uint64_t timestamp;
+    int32_t connection;
+    float q[4];
+    memcpy(&timestamp, stock.bytes+0x38, sizeof(timestamp));
+    memcpy(&connection, stock.bytes+0x88, sizeof(connection));
+    memcpy(q, stock.bytes, sizeof(q));
+    __atomic_add_fetch(&g_position_calls[handle], 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_position_stock_time[handle], timestamp, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_position_stock_connection[handle], connection, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_position_stock_valid[handle], stock.bytes[0x8c], __ATOMIC_RELAXED);
+    double norm = 0;
+    for (int i=0;i<4;++i) norm += (double)q[i]*q[i];
+    /* This experiment only replaces 12 position bytes in a usable original
+       state. Missing native timing/presence is a separate experiment, not an
+       excuse to synthesize a full state here. Never wait on the upload thread. */
+    if (!timestamp || connection != 2 || !stock.bytes[0x8c] ||
+        !isfinite(norm) || norm < .8 || norm > 1.2) return stock;
+    if (mode == 16) {
+        /* Native-path control experiment: exactly +25 cm on native Y. No
+           Lighthouse samples, registration, room transform, or pose lock. */
+        float position[3];
+        memcpy(position, stock.bytes+0x10, sizeof(position));
+        for (int i=0;i<3;++i)
+            if (!isfinite(position[i]) || fabsf(position[i]) > 1000.f) return stock;
+        uint32_t input_bits, output_bits;
+        memcpy(&input_bits, &position[1], 4);
+        position[1] += .25f;
+        memcpy(&output_bits, &position[1], 4);
+        if (current_test_mode() != 16) return stock;
+        memcpy(stock.bytes+0x14, &position[1], 4);
+        __atomic_store_n(&g_offset_input_y[handle], input_bits, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_offset_output_y[handle], output_bits, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_position_applied[handle], 1, __ATOMIC_RELAXED);
+        return stock;
+    }
+    if (pthread_mutex_trylock(&g_pose_lock) != 0) return stock;
+    TrackingPose corrected;
+    int fresh = corrected_pose_locked(handle+1, 15, boot_ns(), &corrected);
+    pthread_mutex_unlock(&g_pose_lock);
+    if (fresh && current_test_mode() == 15) {
+        float position[3] = {(float)corrected.p[0], (float)corrected.p[1], (float)corrected.p[2]};
+        memcpy(stock.bytes+0x10, position, sizeof(position));
+        __atomic_add_fetch(&g_position_applied[handle], 1, __ATOMIC_RELAXED);
+    }
+    return stock;
 }
 
 static ControllerState hooked_controller_state(int handle, int prediction) {
     ControllerState stock = g_original_controller(handle, prediction);
+    int mode = current_test_mode();
+    if (mode == 0) return stock;
+    if (mode == 15 || mode == 16) return position_only_state(stock, handle, mode);
     uint64_t stock_timestamp = 0;
     float stock_position[3] = {0};
     float stock_linear_velocity[3] = {0};
@@ -339,7 +427,6 @@ static ControllerState hooked_controller_state(int handle, int prediction) {
     memcpy(stock_position, stock.bytes + 0x10, sizeof(stock_position));
     memcpy(stock_linear_velocity, stock.bytes + 0x28, sizeof(stock_linear_velocity));
     memcpy(stock_motion_velocity, stock.bytes + 0x90, sizeof(stock_motion_velocity));
-    int mode = __atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE);
     TrackingPose corrected = {0};
     int corrected_fresh = 0;
     uint64_t output_timestamp = stock_timestamp;
@@ -581,11 +668,18 @@ static int read_room_profile(RoomTransform *room) {
 
 static int read_test_mode(void) {
     FILE *file = fopen(TEST_MODE_PATH, "r");
-    if (!file) return 6;
-    int mode = 6;
-    int count = fscanf(file, "%d", &mode);
+    if (!file) return 0;
+    int mode = 0;
+    unsigned long long deadline = 0;
+    int count = fscanf(file, "%d %llu", &mode, &deadline);
     fclose(file);
-    return count == 1 && mode >= 0 && mode <= 14 ? mode : 0;
+    if (count < 1 || mode < 0 || mode > 16) return 0;
+    if (mode == 15 || mode == 16) {
+        uint64_t now = boot_ns();
+        if (count != 2 || deadline <= now || deadline-now > 60000000000ull) return 0;
+        __atomic_store_n(&g_test_deadline_ns, deadline, __ATOMIC_RELEASE);
+    }
+    return mode;
 }
 
 static void *room_profile_thread(void *unused) {
@@ -606,7 +700,6 @@ static void *room_profile_thread(void *unused) {
             }
         }
         int mode = read_test_mode();
-        __atomic_store_n(&g_test_mode, mode, __ATOMIC_RELEASE);
         if (mode != previous_mode) {
             pthread_mutex_lock(&g_pose_lock);
             memset(g_frozen_pose, 0, sizeof(g_frozen_pose));
@@ -616,14 +709,35 @@ static void *room_profile_thread(void *unused) {
             memset(g_output_last,0,sizeof(g_output_last));
             memset(&g_alignment,0,sizeof(g_alignment));
             g_alignment_samples=0;
+            __atomic_store_n(&g_test_mode, mode, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&g_pose_lock);
             __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
                 "controller injection mode changed to %d", mode);
             previous_mode = mode;
         }
         update_controller_handles();
+        if (mode == 15 || mode == 16) {
+            for (int hand=0;hand<2;++hand) {
+                __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
+                    "position-only hand=%d calls=%u applied=%u stock-time=%llu stock-connection=%d stock-valid=%d",
+                    hand+1, __atomic_load_n(&g_position_calls[hand],__ATOMIC_RELAXED),
+                    __atomic_load_n(&g_position_applied[hand],__ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&g_position_stock_time[hand],__ATOMIC_RELAXED),
+                    __atomic_load_n(&g_position_stock_connection[hand],__ATOMIC_RELAXED),
+                    __atomic_load_n(&g_position_stock_valid[hand],__ATOMIC_RELAXED));
+                if (mode == 16) {
+                    uint32_t in_bits=__atomic_load_n(&g_offset_input_y[hand],__ATOMIC_RELAXED);
+                    uint32_t out_bits=__atomic_load_n(&g_offset_output_y[hand],__ATOMIC_RELAXED);
+                    float input_y, output_y;
+                    memcpy(&input_y,&in_bits,4); memcpy(&output_y,&out_bits,4);
+                    __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
+                        "native-offset hand=%d delta-y=0.250 last-input-y=%.4f last-output-y=%.4f",
+                        hand+1,input_y,output_y);
+                }
+            }
+        }
         static unsigned heartbeat;
-        if (mode >= 13 && ++heartbeat % 5 == 0) {
+        if (mode >= 13 && mode != 16 && ++heartbeat % 5 == 0) {
             pthread_mutex_lock(&g_pose_lock);
             for (int source=1;source<=3;++source) {
                 TrackingFilter *f=&g_filters[source];
@@ -809,6 +923,16 @@ static void *install_thread(void *unused) {
         HookSearch head = {"/libvrstreaming.so","sxrGetPredictedHeadPose",NULL,0};
         dl_iterate_phdr(find_slot,&head);
         if (g_original_controller && controller.slot && g_left_handle && g_right_handle) {
+            /* Do not stack a new adapter over an earlier experiment. Android's
+               system Airlink UID cannot be inspected with run-as from ADB;
+               check the actual import slots inside the target process. */
+            if (__atomic_load_n(controller.slot,__ATOMIC_SEQ_CST) != (void *)g_original_controller ||
+                (head.slot && g_original_head &&
+                 __atomic_load_n(head.slot,__ATOMIC_SEQ_CST) != (void *)g_original_head)) {
+                __android_log_print(ANDROID_LOG_ERROR,LOG_TAG,
+                    "position diagnostic refused: existing/unexpected hook; restart Airlink");
+                return NULL;
+            }
             g_stock_left = __atomic_load_n(g_left_handle, __ATOMIC_SEQ_CST);
             g_stock_right = __atomic_load_n(g_right_handle, __ATOMIC_SEQ_CST);
             if (replace_slot(controller.slot, (void *)hooked_controller_state) != 0) {
@@ -821,6 +945,10 @@ static void *install_thread(void *unused) {
             __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
                 "controller hook installed; HMD output unchanged; observer=%d mode=%d; stock handles left=%d right=%d",
                 head_observer,__atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE), g_stock_left, g_stock_right);
+            Dl_info own_library = {0};
+            if (head_observer && dladdr((void *)install_thread,&own_library) && own_library.dli_fname)
+                __android_log_print(ANDROID_LOG_WARN,LOG_TAG,
+                    "position diagnostic ready library=%s", own_library.dli_fname);
             pthread_t reader;
             if (pthread_create(&reader, NULL, bridge_reader_thread, NULL) == 0) pthread_detach(reader);
             pthread_t profile_reader;

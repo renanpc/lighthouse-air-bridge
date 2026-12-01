@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "libsurvive/survive.h"
+#include "controller_identity.h"
 
 extern int survive_vive_add_usb_fd(SurviveContext *ctx, int file_descriptor);
 extern int survive_vive_usb_device_count(SurviveContext *ctx);
@@ -35,6 +36,8 @@ static int last_poll_result;
 static char last_pose_name[16];
 static SurvivePose last_pose;
 static uint64_t last_pose_ns[4];
+static char source_identity[4][64];
+static unsigned long long unassigned_pose_count;
 static JavaVM *java_vm;
 static jobject java_bridge;
 static jmethodID publish_pose_method;
@@ -44,13 +47,6 @@ static uint64_t tracking_now_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_BOOTTIME, &t);
     return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec;
-}
-
-static int source_for_object(const SurviveObject *object) {
-    if (object->object_type == SURVIVE_OBJECT_TYPE_HMD) return 3;
-    if (strcmp(object->codename, "WM0") == 0) return 1;
-    if (strcmp(object->codename, "WM1") == 0) return 2;
-    return 0;
 }
 
 static void publish_controller_state(SurviveObject *object, int event_type) {
@@ -127,15 +123,27 @@ static void bridge_pose(SurviveObject *object, survive_long_timecode timecode, c
         return;
     }
     survive_default_pose_process(object, timecode, pose);
+    int source = source_for_object(object);
     pthread_mutex_lock(&state_lock);
     pose_count++;
-    if (object->object_type == SURVIVE_OBJECT_TYPE_HMD) hmd_pose_count++;
-    else if (strcmp(object->codename, "WM0") == 0) left_pose_count++;
-    else if (strcmp(object->codename, "WM1") == 0) right_pose_count++;
+    unsigned long long hand_pose_count = 0;
+    if (source == 3) hmd_pose_count++;
+    else if (source == 1) hand_pose_count = ++left_pose_count;
+    else if (source == 2) hand_pose_count = ++right_pose_count;
+    else unassigned_pose_count++;
+    if (source) {
+        char identity[64];
+        snprintf(identity, sizeof(identity), "%s/%s subtype=%d",
+                 object->codename, object->serial_number, (int)object->object_subtype);
+        if (strcmp(source_identity[source], identity) != 0) {
+            snprintf(source_identity[source], sizeof(source_identity[source]), "%s", identity);
+            __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
+                "Source identity source=%d %s (model-based routing)", source, identity);
+        }
+        last_pose_ns[source] = tracking_now_ns();
+    }
     snprintf(last_pose_name, sizeof(last_pose_name), "%s", object->codename);
     last_pose = *pose;
-    int pose_source = source_for_object(object);
-    if (pose_source) last_pose_ns[pose_source] = tracking_now_ns();
     if (pose_count == 1 || pose_count % 500 == 0) {
         __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
                             "Pose %llu %s position=(%.4f, %.4f, %.4f)",
@@ -144,12 +152,10 @@ static void bridge_pose(SurviveObject *object, survive_long_timecode timecode, c
     }
     pthread_mutex_unlock(&state_lock);
 
-    if ((source_for_object(object) == 1 && left_pose_count % 30 == 0) ||
-        (source_for_object(object) == 2 && right_pose_count % 30 == 0)) {
+    if (hand_pose_count && hand_pose_count % 30 == 0) {
         publish_controller_state(object, 0);
     }
 
-    int source = source_for_object(object);
     if (source && java_vm && java_bridge && publish_pose_method) {
         JNIEnv *env = NULL;
         int attached_here = 0;
@@ -203,6 +209,8 @@ static jboolean native_start_impl(JNIEnv *env, jobject instance, jstring config_
     last_poll_result = 0;
     last_pose_name[0] = 0;
     memset(last_pose_ns, 0, sizeof(last_pose_ns));
+    memset(source_identity, 0, sizeof(source_identity));
+    unassigned_pose_count = 0;
     if ((*env)->GetJavaVM(env, &java_vm) != JNI_OK) {
         pthread_mutex_unlock(&state_lock);
         return JNI_FALSE;
@@ -346,7 +354,7 @@ Java_com_pimax_lighthousebridge_NativeTrackingBridge_nativeHasUsbFd(JNIEnv *env,
 JNIEXPORT jstring JNICALL
 Java_com_pimax_lighthousebridge_NativeTrackingBridge_nativeStatus(JNIEnv *env, jclass type) {
     (void)type;
-    char text[768];
+    char text[1024];
     pthread_mutex_lock(&api_lock);
     pthread_mutex_lock(&state_lock);
     SurviveContext *ctx = survive_ctx;
@@ -355,11 +363,13 @@ Java_com_pimax_lighthousebridge_NativeTrackingBridge_nativeStatus(JNIEnv *env, j
     long long age[4];
     for (int i=1;i<=3;++i) age[i] = last_pose_ns[i] ? (long long)((now-last_pose_ns[i])/1000000ull) : -1;
     snprintf(text, sizeof(text),
-             "Native solver: %s, USB devices=%d (adoptions=%llu), poses=%llu (HMD=%llu, left=%llu, right=%llu), inputs=%llu, poll=%d%s%s\nPose age ms: HMD=%lld, left=%lld, right=%lld (-1=no samples)",
+             "Native solver: %s, USB devices=%d (adoptions=%llu), poses=%llu (HMD=%llu, left=%llu, right=%llu), inputs=%llu, poll=%d%s%s\nPose age ms: HMD=%lld, left=%lld, right=%lld (-1=no samples)\nModel identity (last seen): left=%s; right=%s; unassigned poses=%llu",
              survive_ctx ? (atomic_load(&poll_running) ? "running" : "stopped") : "inactive",
              live_usb_devices, usb_adoption_count, pose_count, hmd_pose_count, left_pose_count, right_pose_count,
              input_count, last_poll_result, last_pose_name[0] ? ", latest=" : "", last_pose_name,
-             age[3], age[1], age[2]);
+             age[3], age[1], age[2],
+             source_identity[1][0] ? source_identity[1] : "unassigned",
+             source_identity[2][0] ? source_identity[2] : "unassigned", unassigned_pose_count);
     pthread_mutex_unlock(&state_lock);
     pthread_mutex_unlock(&api_lock);
     return (*env)->NewStringUTF(env, text);

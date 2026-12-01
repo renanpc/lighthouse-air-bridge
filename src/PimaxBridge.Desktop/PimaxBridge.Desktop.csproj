@@ -13,18 +13,13 @@
     <ApplicationIcon />
   </PropertyGroup>
   <ItemGroup>
-    <Content Include="..\..\headset\app\build\outputs\apk\debug\app-debug.apk"
+    <Content Include="$(MSBuildProjectDirectory)\..\..\headset\app\build\outputs\apk\debug\app-debug.apk"
              Link="Headset\PimaxLighthouseBridge.apk"
-             Condition="Exists('..\..\headset\app\build\outputs\apk\debug\app-debug.apk')"
+             Condition="Exists('$(MSBuildProjectDirectory)\..\..\headset\app\build\outputs\apk\debug\app-debug.apk')"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\README.md"
              Link="README.md"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\..\headset\airlink-agent\libpimax_lighthouse_airlink_agent.so"
-             Link="Headset\libpimax_lighthouse_airlink_agent.so"
-             Condition="Exists('..\..\headset\airlink-agent\libpimax_lighthouse_airlink_agent.so')"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

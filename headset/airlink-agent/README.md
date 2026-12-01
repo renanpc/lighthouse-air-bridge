@@ -22,3 +22,10 @@ Headset/controller alignment, raw pose stability, stock-controller isolation,
 button semantics and battery/haptics all still need end-to-end validation.
 See [the investigation notes](../../docs/STABILITY-2026-09-11.md) and the saved
 recording replays; smoothing alone did not remove the large raw-pose jumps.
+
+The next supervised experiment is **mode 15**, a leased position-only update
+that preserves the native controller state except for its position. It requires
+usable original timing/presence and does not establish Index-only use. Source
+now defaults to mode 0 when no mode file exists. Build this diagnostic to the
+explicit artifacts path; the historical bundled binaries are not updated by
+that command. See [the test/recovery guide](../../docs/AIRLINK-POSITION-TEST.md).

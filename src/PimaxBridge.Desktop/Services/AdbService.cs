@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using PimaxBridge.Desktop.Models;
 
@@ -7,8 +8,6 @@ namespace PimaxBridge.Desktop.Services;
 
 public sealed partial class AdbService
 {
-    private const string SupportedAirlinkVersion = "1.0.0.08";
-    private const string SupportedAirlinkSha256 = "adf2bc8a54e519378b2316617159744da3472dee72075ada78a24d11ee90d96b";
     private readonly string _adbPath;
 
     public AdbService(string adbPath)
@@ -199,20 +198,97 @@ public sealed partial class AdbService
         return RunAsync(["-s", endpoint, "install", "--no-streaming", "-r", apkPath], TimeSpan.FromMinutes(2), cancellationToken);
     }
 
+    public async Task<bool> TryBackupBridgeCalibrationAsync(
+        string endpoint,
+        string backupPath,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var contents = await RunForDeviceAsync(endpoint,
+                ["shell", "run-as", "com.pimax.lighthousebridge", "cat", "files/libsurvive-config.json"],
+                cancellationToken);
+            if (string.IsNullOrWhiteSpace(contents)) return false;
+            using var document = JsonDocument.Parse(contents);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
+
+            var directory = Path.GetDirectoryName(Path.GetFullPath(backupPath));
+            if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+            var temporaryPath = backupPath + ".new";
+            await File.WriteAllTextAsync(temporaryPath, contents + Environment.NewLine, cancellationToken);
+            File.Move(temporaryPath, backupPath, true);
+            return true;
+        }
+        catch (AdbException)
+        {
+            return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> TryRestoreBridgeCalibrationAsync(
+        string endpoint,
+        string backupPath,
+        CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(backupPath)) return false;
+        var contents = await File.ReadAllTextAsync(backupPath, cancellationToken);
+        try
+        {
+            using var document = JsonDocument.Parse(contents);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        const string remoteTemporaryPath = "/data/local/tmp/pimax-lighthouse-calibration.json";
+        await RunAsync(["-s", endpoint, "push", backupPath, remoteTemporaryPath],
+            TimeSpan.FromSeconds(20), cancellationToken);
+        try
+        {
+            await RunForDeviceAsync(endpoint, ["shell", "chmod", "644", remoteTemporaryPath], cancellationToken);
+            await RunForDeviceAsync(endpoint,
+                ["shell", "run-as", "com.pimax.lighthousebridge", "cp", remoteTemporaryPath,
+                    "files/libsurvive-config.json"], cancellationToken);
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                await RunForDeviceAsync(endpoint, ["shell", "rm", "-f", remoteTemporaryPath], cancellationToken);
+            }
+            catch
+            {
+                // A stale temporary copy contains only calibration and is harmless.
+            }
+        }
+    }
+
     public Task<string> SendBridgeCommandAsync(
         string endpoint,
         string command,
         CancellationToken cancellationToken = default)
+        => RunForDeviceAsync(endpoint, BuildBridgeCommandArguments(command), cancellationToken);
+
+    public static IReadOnlyList<string> BuildBridgeCommandArguments(string command)
     {
         var allowed = new[] { "start", "prepare", "stop", "pair-left", "pair-right" };
         if (!allowed.Contains(command, StringComparer.Ordinal))
         {
             throw new ArgumentOutOfRangeException(nameof(command));
         }
-        return RunForDeviceAsync(endpoint,
-            ["shell", "am", "broadcast", "-a", "com.pimax.lighthousebridge.COMMAND",
-                "-n", "com.pimax.lighthousebridge/.CommandReceiver", "--es", "command", command],
-            cancellationToken);
+        // FLAG_INCLUDE_STOPPED_PACKAGES is required immediately after `adb install`.
+        // Without it Android silently drops the first normalization command and an
+        // older Lighthouse route can remain selected.
+        return ["shell", "am", "broadcast", "-f", "0x20",
+            "-a", "com.pimax.lighthousebridge.COMMAND",
+            "-n", "com.pimax.lighthousebridge/.CommandReceiver", "--es", "command", command];
     }
 
     public Task<string> ReadBridgeStatusAsync(
@@ -230,41 +306,6 @@ public sealed partial class AdbService
             ["-s", endpoint, "forward", $"tcp:{localPort}", "localabstract:pimax.lighthousebridge.v1"],
             TimeSpan.FromSeconds(10),
             cancellationToken);
-
-    public async Task<AirlinkAgentResult> InstallAndAttachAirlinkAgentAsync(
-        string endpoint,
-        string localAgentPath,
-        RoomProfile roomProfile,
-        CancellationToken cancellationToken = default)
-    {
-        if (!File.Exists(localAgentPath))
-            throw new FileNotFoundException("The bundled Airlink adapter is missing.", localAgentPath);
-
-        var packageInfo = await RunForDeviceAsync(endpoint,
-            ["shell", "dumpsys", "package", "com.pimax.vrstreaming"], cancellationToken);
-        var version = AirlinkVersionRegex().Match(packageInfo).Groups[1].Value;
-        if (!string.Equals(version, SupportedAirlinkVersion, StringComparison.Ordinal))
-            throw new AdbException($"Airlink {version} is not supported by this experimental adapter.");
-
-        var hashOutput = await RunForDeviceAsync(endpoint,
-            ["shell", "sha256sum", "/system/priv-app-vr/PimaxVrStreaming/PimaxVrStreaming.apk"], cancellationToken);
-        var hash = hashOutput.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-        if (!string.Equals(hash, SupportedAirlinkSha256, StringComparison.OrdinalIgnoreCase))
-            throw new AdbException("The installed Airlink build does not match the adapter's verified APK hash.");
-
-        var processText = await RunForDeviceAsync(endpoint,
-            ["shell", "pidof", "com.pimax.vrstreaming"], cancellationToken);
-        if (!int.TryParse(processText.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(), out var processId))
-            throw new AdbException("Pimax Airlink is not running on the headset. Open Airlink, then try again.");
-
-        await UpdateAirlinkRoomProfileAsync(endpoint, roomProfile, cancellationToken);
-        const string remotePath = "/data/local/tmp/libpimax_lighthouse_airlink_agent.so";
-        await RunAsync(["-s", endpoint, "push", localAgentPath, remotePath], TimeSpan.FromSeconds(20), cancellationToken);
-        await RunForDeviceAsync(endpoint, ["shell", "chmod", "755", remotePath], cancellationToken);
-        await RunForDeviceAsync(endpoint,
-            ["shell", "cmd", "activity", "attach-agent", processId.ToString(), remotePath], cancellationToken);
-        return new AirlinkAgentResult(processId, version, hash);
-    }
 
     public async Task UpdateAirlinkRoomProfileAsync(
         string endpoint,
@@ -302,21 +343,6 @@ public sealed partial class AdbService
         finally
         {
             try { File.Delete(localPath); } catch { }
-        }
-    }
-
-    public async Task<int?> GetAirlinkProcessIdAsync(string endpoint, CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            var text = await RunForDeviceAsync(endpoint,
-                ["shell", "pidof", "com.pimax.vrstreaming"], cancellationToken);
-            return int.TryParse(text.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(), out var processId)
-                ? processId : null;
-        }
-        catch (AdbException)
-        {
-            return null;
         }
     }
 

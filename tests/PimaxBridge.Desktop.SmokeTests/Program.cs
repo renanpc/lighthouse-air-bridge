@@ -1,6 +1,7 @@
 using PimaxBridge.Desktop.Services;
 using PimaxBridge.Desktop.Models;
 using System.Buffers.Binary;
+using System.Diagnostics;
 
 var failures = new List<string>();
 
@@ -39,6 +40,9 @@ Check(AdbService.ParseWifiAddress(addressFixture) == "192.168.50.242", "Wi-Fi IP
 Check(AdbService.ParseWifiAddress("wlan0: DOWN") is null, "missing Wi-Fi address rejection");
 Check(AdbService.NormalizeEndpoint("192.168.50.242") == "192.168.50.242:5555", "default port normalization");
 Check(AdbService.NormalizeEndpoint("192.168.50.242:5566") == "192.168.50.242:5566", "explicit port preservation");
+var stopCommand = AdbService.BuildBridgeCommandArguments("stop");
+Check(stopCommand.Contains("0x20") && stopCommand.Contains("com.pimax.lighthousebridge/.CommandReceiver") &&
+      stopCommand[^1] == "stop", "bridge commands include freshly installed companion packages");
 try
 {
     AdbService.NormalizeEndpoint("not a valid endpoint");
@@ -75,6 +79,35 @@ var transformedPose = RoomPoseTransform.Apply(parsedPose, new RoomProfile
 });
 Check(Math.Abs(transformedPose.X - 1.0) < 1e-9 && Math.Abs(transformedPose.Y - 2.5) < 1e-9 &&
       Math.Abs(transformedPose.Z) < 1e-9, "room center, yaw, and floor transform");
+
+var mappingName = $@"Local\PimaxLighthouseAirBridge.test.{Guid.NewGuid():N}";
+using (var publisher = new BridgeSharedMemoryPublisher(mappingName))
+{
+    publisher.SetConnected(true);
+    publisher.PublishPose(parsedPose with { Device = TrackedDevice.LeftController });
+    publisher.PublishRoomProfile(new RoomProfile
+    {
+        CenterMeters = [4.0, 5.0, 6.0],
+        Forward = [1.0, 0.0, 0.0],
+        FloorHeightOffsetMeters = 0.25,
+        ModifiedAt = DateTimeOffset.FromUnixTimeMilliseconds(1234)
+    });
+    var snapshot = BridgeSharedMemoryPublisher.ReadStableSnapshot(mappingName);
+    Check(BinaryPrimitives.ReadUInt32LittleEndian(snapshot) == BridgeSharedMemoryPublisher.Magic,
+        "shared snapshot magic");
+    Check(BinaryPrimitives.ReadUInt16LittleEndian(snapshot.AsSpan(4)) == BridgeSharedMemoryPublisher.Version &&
+          BinaryPrimitives.ReadUInt16LittleEndian(snapshot.AsSpan(6)) == BridgeSharedMemoryPublisher.SnapshotSize,
+        "shared snapshot version and size");
+    Check((BinaryPrimitives.ReadUInt32LittleEndian(snapshot.AsSpan(12)) & 3U) == 3U,
+        "shared snapshot enabled and connected flags");
+    Check((BinaryPrimitives.ReadUInt32LittleEndian(snapshot.AsSpan(64)) & 1U) == 1U &&
+          Math.Abs(BitConverter.ToDouble(snapshot, 96) - 1.0) < 1e-9 &&
+          BinaryPrimitives.ReadInt64LittleEndian(snapshot.AsSpan(88)) <= Stopwatch.GetTimestamp(),
+        "shared snapshot controller pose and freshness clock");
+    Check(Math.Abs(BitConverter.ToDouble(snapshot, 328) - 4.0) < 1e-9 &&
+          Math.Abs(BitConverter.ToDouble(snapshot, 376) - 0.25) < 1e-9,
+        "shared snapshot room profile");
+}
 
 if (args.Length == 3)
 {
