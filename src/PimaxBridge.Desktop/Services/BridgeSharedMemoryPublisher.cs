@@ -6,12 +6,13 @@ namespace PimaxBridge.Desktop.Services;
 
 public sealed class BridgeSharedMemoryPublisher : IDisposable
 {
-    public const string DefaultMappingName = @"Local\PimaxLighthouseAirBridge.v1";
+    public const string DefaultMappingName = @"Local\PimaxLighthouseAirBridge.v2";
     public const uint Magic = 0x504C4842;
-    public const ushort Version = 1;
+    public const ushort Version = 2;
     public const int SnapshotSize = 768;
     public const int SequenceOffset = 8;
     public const int FlagsOffset = 12;
+    public const int StreamEpochOffset = 32;
     public const int LeftPoseOffset = 64;
     public const int RightPoseOffset = 152;
     public const int HeadsetPoseOffset = 240;
@@ -31,6 +32,7 @@ public sealed class BridgeSharedMemoryPublisher : IDisposable
     {
         _mapping = MemoryMappedFile.CreateOrOpen(mappingName, SnapshotSize, MemoryMappedFileAccess.ReadWrite);
         _view = _mapping.CreateViewAccessor(0, SnapshotSize, MemoryMappedFileAccess.ReadWrite);
+        _sequence = _view.ReadInt32(SequenceOffset);
         WriteTransaction(() =>
         {
             _view.Write(0, Magic);
@@ -39,6 +41,9 @@ public sealed class BridgeSharedMemoryPublisher : IDisposable
             _view.Write(FlagsOffset, _flags);
             _view.Write(16, Stopwatch.GetTimestamp());
             _view.Write(24, Stopwatch.Frequency);
+            _view.Write(StreamEpochOffset, Stopwatch.GetTimestamp());
+            ClearPoseFlags();
+            _view.Write(RoomProfileOffset + 40, -1.0);
         });
     }
 
@@ -47,12 +52,15 @@ public sealed class BridgeSharedMemoryPublisher : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            if (connected == ((_flags & StreamConnected) != 0)) return;
             if (connected) _flags |= StreamConnected;
             else _flags &= ~StreamConnected;
             WriteTransactionLocked(() =>
             {
                 _view.Write(FlagsOffset, _flags);
                 _view.Write(16, Stopwatch.GetTimestamp());
+                _view.Write(StreamEpochOffset, Stopwatch.GetTimestamp());
+                ClearPoseFlags();
             });
         }
     }
@@ -66,7 +74,7 @@ public sealed class BridgeSharedMemoryPublisher : IDisposable
             TrackedDevice.Headset => HeadsetPoseOffset,
             _ => -1
         };
-        if (offset < 0) return;
+        if (offset < 0 || pose.CaptureQpc <= 0) return;
 
         lock (_gate)
         {
@@ -77,7 +85,7 @@ public sealed class BridgeSharedMemoryPublisher : IDisposable
                 _view.Write(offset + 4, (uint)pose.Device);
                 _view.Write(offset + 8, pose.LighthouseTimecode);
                 _view.Write(offset + 16, pose.ReceivedMonotonicNanos);
-                _view.Write(offset + 24, Stopwatch.GetTimestamp());
+                _view.Write(offset + 24, pose.CaptureQpc);
                 _view.Write(offset + 32, pose.X);
                 _view.Write(offset + 40, pose.Y);
                 _view.Write(offset + 48, pose.Z);
@@ -88,6 +96,13 @@ public sealed class BridgeSharedMemoryPublisher : IDisposable
                 _view.Write(16, Stopwatch.GetTimestamp());
             });
         }
+    }
+
+    private void ClearPoseFlags()
+    {
+        _view.Write(LeftPoseOffset, 0U);
+        _view.Write(RightPoseOffset, 0U);
+        _view.Write(HeadsetPoseOffset, 0U);
     }
 
     public void PublishRoomProfile(RoomProfile profile)

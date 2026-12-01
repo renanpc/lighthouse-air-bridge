@@ -21,8 +21,19 @@ XrSpace view_space_handle = reinterpret_cast<XrSpace>(0x4500);
 bool valid_location = true;
 int locate_calls{};
 int locate_view_calls{};
+bool emit_origin_change{};
 
 XrResult XRAPI_CALL stub_destroy_instance(XrInstance) { return XR_SUCCESS; }
+XrResult XRAPI_CALL stub_poll_event(XrInstance, XrEventDataBuffer* buffer) {
+    if (!emit_origin_change) return XR_EVENT_UNAVAILABLE;
+    emit_origin_change = false;
+    XrEventDataReferenceSpaceChangePending event{XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING};
+    event.session = session_handle;
+    event.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    event.changeTime = 100;
+    std::memcpy(buffer, &event, sizeof(event));
+    return XR_SUCCESS;
+}
 XrResult XRAPI_CALL stub_create_action_set(
         XrInstance, const XrActionSetCreateInfo*, XrActionSet* action_set) {
     *action_set = action_set_handle;
@@ -55,7 +66,8 @@ XrResult XRAPI_CALL stub_destroy_space(XrSpace) { return XR_SUCCESS; }
 XrResult XRAPI_CALL stub_locate_space(XrSpace, XrSpace, XrTime, XrSpaceLocation* location) {
     ++locate_calls;
     location->locationFlags = valid_location
-        ? XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT : 0;
+        ? XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+          XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT : 0;
     location->pose.orientation = {0, 0, 0, 1};
     location->pose.position = {1, 2, 3};
     return XR_SUCCESS;
@@ -67,7 +79,8 @@ XrResult XRAPI_CALL stub_locate_views(
     ++locate_view_calls;
     *count = 2;
     state->viewStateFlags = XR_VIEW_STATE_POSITION_VALID_BIT |
-        XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+        XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT |
+        XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
     if (capacity >= 2 && views) {
         constexpr float half_angle = 0.13052619f;  // sin(15 / 2 degrees)
         constexpr float cosine = 0.99144486f;
@@ -103,6 +116,7 @@ XrResult XRAPI_CALL stub_get_instance_proc_addr(
 #define STUB(openxr_name, stub_name) if (std::strcmp(name, #openxr_name) == 0) { \
     *function = reinterpret_cast<PFN_xrVoidFunction>(stub_##stub_name); return XR_SUCCESS; }
     STUB(xrDestroyInstance, destroy_instance)
+    STUB(xrPollEvent, poll_event)
     STUB(xrCreateActionSet, create_action_set)
     STUB(xrDestroyActionSet, destroy_action_set)
     STUB(xrCreateAction, create_action)
@@ -184,20 +198,66 @@ int main() {
     snapshot.flags = pimax_lighthouse_layer::kSnapshotEnabled | pimax_lighthouse_layer::kStreamConnected;
     pimax_lighthouse_layer::SpaceRecord left_record{
         instance_handle, session_handle, true, pimax_lighthouse_layer::HandRole::Left};
-    XrPosef native_hmd{{0, 0, 0, 1}, {0, 0, 0}};
+    constexpr double half_sqrt_two = 0.7071067811865475244;
+    snapshot.headset.qw = snapshot.headset.qx = half_sqrt_two;
+    snapshot.left.qw = snapshot.left.qx = half_sqrt_two;
+    pimax_lighthouse_layer::RigidPose alignment{};
     XrSpaceVelocity bridge_velocity{XR_TYPE_SPACE_VELOCITY};
     bridge_velocity.velocityFlags = XR_SPACE_VELOCITY_LINEAR_VALID_BIT |
         XR_SPACE_VELOCITY_ANGULAR_VALID_BIT;
     bridge_velocity.linearVelocity = {4, 5, 6};
     XrSpaceLocation bridge_location{XR_TYPE_SPACE_LOCATION, &bridge_velocity};
     assert(pimax_lighthouse_layer::apply_bridge_snapshot(
-        snapshot, left_record, 20'001, native_hmd, bridge_location));
+        snapshot, left_record, 20'001, alignment, bridge_location));
     expect_near(bridge_location.pose.position.x, 1.0f);
     expect_near(bridge_location.pose.position.y, 0.0f);
     expect_near(bridge_location.pose.position.z, 0.0f);
     expect_near(bridge_location.pose.orientation.w, 1.0f);
     assert(bridge_velocity.velocityFlags == 0);
     expect_near(bridge_velocity.linearVelocity.x, 0.0f);
+    left_record.offset.position.x = 0.25f;
+    assert(pimax_lighthouse_layer::apply_bridge_snapshot(
+        snapshot, left_record, 20'001, alignment, bridge_location));
+    expect_near(bridge_location.pose.position.x, 1.25f);
+    snapshot.room.center[0] = 0.5;
+    snapshot.room.floor_offset = 0.2;
+    snapshot.room.forward[0] = 1.0;
+    snapshot.room.forward[2] = 0.0;
+    assert(pimax_lighthouse_layer::apply_bridge_snapshot(
+        snapshot, left_record, 20'001, alignment, bridge_location));
+    expect_near(bridge_location.pose.position.x, 0.0f);
+    expect_near(bridge_location.pose.position.y, 0.2f);
+    expect_near(bridge_location.pose.position.z, -0.75f);
+    snapshot.room = {};
+    left_record.offset.position.x = 0.0f;
+
+    pimax_lighthouse_layer::AlignmentRecord calibration{};
+    pimax_lighthouse_layer::NativeViewSample sample{reference_space_handle, 1'000'000'000,
+        {{0, 0, 0, 1}, {0, 0, 0}}, 20'000, true};
+    snapshot.stream_epoch = 1;
+    snapshot.headset.android_monotonic_nanos = 1'000'000'000;
+    assert(!pimax_lighthouse_layer::update_alignment(calibration, snapshot, sample,
+        reference_space_handle, sample.display_time + 40'000'000, 0, sample.pc_qpc));
+    assert(calibration.first_view_qpc == 0);
+    for (int i = 0; i <= 3; ++i) {
+        sample.pc_qpc = 20'000 + i * 500;
+        sample.display_time = 1'000'000'000 + i * 50'000'000;
+        snapshot.headset.pc_qpc = sample.pc_qpc;
+        snapshot.headset.android_monotonic_nanos = sample.display_time;
+        assert(pimax_lighthouse_layer::update_alignment(calibration, snapshot, sample,
+            reference_space_handle, sample.display_time, 0, sample.pc_qpc) == (i == 3));
+    }
+    sample.pose.position.x = 0.1f;
+    assert(pimax_lighthouse_layer::update_alignment(calibration, snapshot, sample,
+        reference_space_handle, sample.display_time, 0, sample.pc_qpc));
+    assert(pimax_lighthouse_layer::apply_bridge_snapshot(
+        snapshot, left_record, sample.pc_qpc, calibration.base_from_lighthouse, bridge_location));
+    expect_near(bridge_location.pose.position.x, 1.0f);
+    snapshot.stream_epoch++;
+    assert(!pimax_lighthouse_layer::update_alignment(calibration, snapshot, sample,
+        reference_space_handle, sample.display_time, 0, sample.pc_qpc));
+    assert(!calibration.ready);
+    snapshot.headset.pc_qpc = 20'000;
     pimax_lighthouse_layer::ActionRecord left_pose_record{
         instance_handle, action_set_handle, XR_ACTION_TYPE_POSE_INPUT,
         pimax_lighthouse_layer::HandRole::Left, "left-controller-grip-pose", "Left grip"};
@@ -299,8 +359,12 @@ int main() {
     action_info.action = pose_action;
     action_info.subactionPath = XR_NULL_PATH;  // Hand is recovered from the action's sole subaction path.
     action_info.poseInActionSpace.orientation.w = 1;
+    action_info.poseInActionSpace.position.x = 0.25f;
     XrSpace action{};
     assert(xrCreateActionSpace(session, &action_info, &action) == XR_SUCCESS);
+    pimax_lighthouse_layer::SpaceRecord action_space_record{};
+    assert(pimax_lighthouse_layer::lookup_space(action, action_space_record, reference_cached_dispatch));
+    expect_near(action_space_record.offset.position.x, 0.25f);
 
     XrViewLocateInfo view_info{XR_TYPE_VIEW_LOCATE_INFO};
     view_info.displayTime = 10;
@@ -318,6 +382,13 @@ int main() {
     expect_near(cached_session.native_view.pose.position.x, 0.0f);
     expect_near(cached_session.native_view.pose.position.y, 1.6f);
     expect_near(cached_session.native_view.pose.orientation.w, 1.0f);
+    pimax_lighthouse_layer::g_alignments[reference].ready = true;
+    emit_origin_change = true;
+    XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
+    assert(xrPollEvent(instance, &event) == XR_SUCCESS);
+    assert(pimax_lighthouse_layer::lookup_session(session, cached_session, cached_dispatch));
+    assert(!cached_session.native_view.valid && cached_session.alignment_valid_from == 100);
+    assert(!pimax_lighthouse_layer::g_alignments.contains(reference));
 
     _putenv_s(pimax_lighthouse_layer::kOffsetEnvironment, "25");
     _putenv_s(pimax_lighthouse_layer::kUseBridgeEnvironment, "");
@@ -343,6 +414,21 @@ int main() {
     assert(xrDestroySpace(view_reference) == XR_SUCCESS);
     assert(xrDestroySpace(reference) == XR_SUCCESS);
     assert(xrDestroySession(session) == XR_SUCCESS);
+    assert(xrDestroyAction(pose_action) == XR_SUCCESS);
+
+    const XrPath hands[] = {1, 2};
+    pose_action_info.countSubactionPaths = 2;
+    pose_action_info.subactionPaths = hands;
+    assert(create_action(action_set, &pose_action_info, &pose_action) == XR_SUCCESS);
+    pimax_lighthouse_layer::ActionRecord two_hand_action{};
+    assert(pimax_lighthouse_layer::lookup_action(pose_action, instance, two_hand_action));
+    assert(two_hand_action.hand_for(XR_NULL_PATH) == pimax_lighthouse_layer::HandRole::None);
+    assert(two_hand_action.hand_for(hands[1]) == pimax_lighthouse_layer::HandRole::Right);
+    two_hand_action.hand = two_hand_action.hand_for(hands[0]);
+    pose_state.isActive = XR_FALSE;
+    assert(pimax_lighthouse_layer::activate_bridge_pose_action(
+        snapshot, two_hand_action, 20'001, pose_state));
+    assert(pose_state.isActive == XR_TRUE);
     assert(xrDestroyAction(pose_action) == XR_SUCCESS);
     assert(xrDestroyActionSet(action_set) == XR_SUCCESS);
     assert(xrDestroyInstance(instance) == XR_SUCCESS);

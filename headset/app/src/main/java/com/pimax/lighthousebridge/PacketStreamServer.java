@@ -6,6 +6,7 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +36,8 @@ final class PacketStreamServer implements AutoCloseable {
     private static final int TYPE_USB_REPORT = 2;
     private static final int TYPE_TRACKED_POSE = 3;
     private static final int TYPE_CONTROLLER_INPUT = 4;
+    private static final int TYPE_CLOCK_REPLY = 5;
+    private static final long MAX_POSE_QUEUE_AGE_NS = 100_000_000L;
     private static final int MAX_QUEUE = 4096;
 
     private final ExecutorService worker = Executors.newCachedThreadPool();
@@ -135,6 +138,7 @@ final class PacketStreamServer implements AutoCloseable {
 
     private void handleClient(ClientConnection client) {
         try {
+            worker.execute(() -> readClockProbes(client));
             streamClient(client);
         } catch (IOException error) {
             if (running) Log.i(TAG, "Pose stream client disconnected");
@@ -146,10 +150,26 @@ final class PacketStreamServer implements AutoCloseable {
         }
     }
 
+    private void readClockProbes(ClientConnection client) {
+        // Old clients never send data. Closing the client socket unblocks this read.
+        try {
+            DataInputStream input = new DataInputStream(client.socket.getInputStream());
+            while (running && !client.closed) {
+                long sentQpc = input.readLong();
+                long sampledAt = SystemClock.elapsedRealtimeNanos();
+                byte[] echo = ByteBuffer.allocate(Long.BYTES).putLong(sentQpc).array();
+                client.queue.offer(new Frame(TYPE_CLOCK_REPLY, 0, 0,
+                        sequence.incrementAndGet(), sampledAt, echo));
+            }
+        } catch (IOException ignored) {
+            client.close();
+        }
+    }
+
     private void streamClient(ClientConnection client) throws IOException {
         DataOutputStream output = new DataOutputStream(
                 new BufferedOutputStream(client.socket.getOutputStream(), 32 * 1024));
-        byte[] hello = ("{\"protocol\":1,\"socket\":\"" + SOCKET_NAME + "\"}")
+        byte[] hello = ("{\"protocol\":1,\"clockSync\":true,\"socket\":\"" + SOCKET_NAME + "\"}")
                 .getBytes(StandardCharsets.UTF_8);
         writeFrame(output, new Frame(TYPE_HELLO, 0, 0, sequence.incrementAndGet(),
                 SystemClock.elapsedRealtimeNanos(), hello));
@@ -169,6 +189,11 @@ final class PacketStreamServer implements AutoCloseable {
             batch.add(first);
             client.queue.drainTo(batch, 127);
             for (Frame frame : batch) {
+                if (frame.type == TYPE_TRACKED_POSE
+                        && SystemClock.elapsedRealtimeNanos() - frame.monotonicNanos > MAX_POSE_QUEUE_AGE_NS) {
+                    dropped.incrementAndGet();
+                    continue;
+                }
                 writeFrame(output, frame);
                 transmitted.incrementAndGet();
             }

@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using PimaxBridge.Desktop.Models;
 
 namespace PimaxBridge.Desktop.Services;
@@ -35,18 +37,20 @@ public sealed class BridgePacketClient : IAsyncDisposable
         _client = new TcpClient { NoDelay = true };
         await _client.ConnectAsync(IPAddress.Loopback, localPort, cancellationToken);
         _readerTask = ReadLoopAsync(_client, _lifetime.Token);
-        PublishStats(true);
     }
 
     private async Task ReadLoopAsync(TcpClient client, CancellationToken cancellationToken)
     {
+        var clock = new BridgeClock();
+        using var probeLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task? probes = null;
         try
         {
             var stream = client.GetStream();
             var header = new byte[HeaderLength];
             while (!cancellationToken.IsCancellationRequested)
             {
-                await ReadExactlyAsync(stream, header, cancellationToken);
+                await ReadExactlyAsync(stream, header, cancellationToken).ConfigureAwait(false);
                 if (BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0, 4)) != Magic)
                 {
                     throw new InvalidDataException("The headset returned an invalid bridge frame marker.");
@@ -64,11 +68,26 @@ public sealed class BridgePacketClient : IAsyncDisposable
                 }
 
                 var payload = new byte[payloadLength];
-                await ReadExactlyAsync(stream, payload, cancellationToken);
+                await ReadExactlyAsync(stream, payload, cancellationToken).ConfigureAwait(false);
+                var now = Stopwatch.GetTimestamp();
+
+                if (version != 1 || (probes is null && type != 1))
+                    throw new InvalidDataException("Unsupported bridge packet protocol.");
 
                 if (type == 1)
                 {
+                    if (probes is not null)
+                        throw new InvalidDataException("Duplicate bridge handshake.");
+                    using var hello = JsonDocument.Parse(payload);
+                    if (!hello.RootElement.TryGetProperty("clockSync", out var sync) ||
+                        sync.ValueKind != JsonValueKind.True)
+                        throw new InvalidDataException("Update the headset companion to enable synchronized tracking.");
                     _protocolDescription = $"PLHB v{version}: {Encoding.UTF8.GetString(payload)}";
+                    probes = SendClockProbesAsync(client, stream, clock, probeLifetime.Token);
+                }
+                else if (type == 5 && payloadLength == sizeof(long))
+                {
+                    clock.ObserveReply(BinaryPrimitives.ReadInt64BigEndian(payload), receivedMonotonicNanos, now);
                 }
                 else if (type == 2)
                 {
@@ -77,9 +96,9 @@ public sealed class BridgePacketClient : IAsyncDisposable
                     else if (source is >= 3 and <= 5) Interlocked.Increment(ref _hmdPackets);
                     _lastPacketAt = DateTimeOffset.Now;
                 }
-                else if (type == 3)
+                else if (type == 3 && clock.TryMapCapture(receivedMonotonicNanos, now, out var captureQpc))
                 {
-                    var pose = ParsePose(source, receivedMonotonicNanos, payload);
+                    var pose = ParsePose(source, receivedMonotonicNanos, payload) with { CaptureQpc = captureQpc };
                     if (pose.Device == TrackedDevice.LeftController) Interlocked.Increment(ref _leftPoses);
                     else if (pose.Device == TrackedDevice.RightController) Interlocked.Increment(ref _rightPoses);
                     else if (pose.Device == TrackedDevice.Headset) Interlocked.Increment(ref _hmdPoses);
@@ -106,6 +125,32 @@ public sealed class BridgePacketClient : IAsyncDisposable
         {
             PublishStats(false);
             Disconnected?.Invoke(exception);
+        }
+        finally
+        {
+            probeLifetime.Cancel();
+            client.Dispose();
+            if (probes is not null) await probes.ConfigureAwait(false);
+        }
+    }
+
+    private static async Task SendClockProbesAsync(TcpClient client, NetworkStream stream, BridgeClock clock,
+        CancellationToken cancellationToken)
+    {
+        var request = new byte[sizeof(long)];
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                BinaryPrimitives.WriteInt64BigEndian(request, clock.BeginProbe());
+                await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException)
+        {
+            client.Dispose();
         }
     }
 
@@ -140,7 +185,7 @@ public sealed class BridgePacketClient : IAsyncDisposable
         var offset = 0;
         while (offset < buffer.Length)
         {
-            var count = await stream.ReadAsync(buffer.AsMemory(offset), cancellationToken);
+            var count = await stream.ReadAsync(buffer.AsMemory(offset), cancellationToken).ConfigureAwait(false);
             if (count == 0) throw new EndOfStreamException("The headset bridge closed the packet stream.");
             offset += count;
         }

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -18,7 +19,7 @@ public partial class MainWindow : Window
     private BridgePacketClient? _bridgeClient;
     private string? _connectedEndpoint;
     private bool _busy;
-    private TrackedPose? _latestHeadsetPose;
+    private volatile TrackedPose? _latestHeadsetPose;
 
     public MainWindow()
     {
@@ -391,6 +392,7 @@ public partial class MainWindow : Window
             _bridgeClient = null;
         }
         _sharedMemory.SetConnected(false);
+        _latestHeadsetPose = null;
         PacketStreamText.Text = "Packet stream: disconnected";
     }
 
@@ -453,37 +455,46 @@ public partial class MainWindow : Window
 
     private async Task ConnectPacketClientAsync()
     {
-        if (_bridgeClient is not null) await _bridgeClient.DisposeAsync();
-        _bridgeClient = new BridgePacketClient();
-        _bridgeClient.StatsChanged += stats => Dispatcher.InvokeAsync(() =>
+        await DisconnectBridgeClientAsync();
+        var client = new BridgePacketClient();
+        _bridgeClient = client;
+        client.StatsChanged += stats =>
         {
             _sharedMemory.SetConnected(stats.Connected);
-            var age = stats.LastPacketAt is null
-                ? "no controller reports yet"
-                : $"last report {(DateTimeOffset.Now - stats.LastPacketAt.Value).TotalMilliseconds:0} ms ago";
-            PacketStreamText.Text =
-                $"Tracking stream: {(stats.Connected ? "connected" : "disconnected")} — " +
-                $"poses left {stats.LeftPoses:N0}, right {stats.RightPoses:N0}, headset {stats.HmdPoses:N0}; " +
-                $"inputs left {stats.LeftInputs:N0}, right {stats.RightInputs:N0}; {age}.";
-        });
-        _bridgeClient.PoseReceived += pose =>
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (_bridgeClient != client) return;
+                var age = stats.LastPacketAt is null
+                    ? "no controller reports yet"
+                    : $"last report {(DateTimeOffset.Now - stats.LastPacketAt.Value).TotalMilliseconds:0} ms ago";
+                PacketStreamText.Text =
+                    $"Tracking stream: {(stats.Connected ? "connected" : "disconnected")} — " +
+                    $"poses left {stats.LeftPoses:N0}, right {stats.RightPoses:N0}, headset {stats.HmdPoses:N0}; " +
+                    $"inputs left {stats.LeftInputs:N0}, right {stats.RightInputs:N0}; {age}.";
+            });
+        };
+        client.PoseReceived += pose =>
         {
             _sharedMemory.PublishPose(pose);
             if (pose.Device != TrackedDevice.Headset) return;
+            var firstPose = _latestHeadsetPose is null;
             _latestHeadsetPose = pose;
+            if (!firstPose) return;
             Dispatcher.InvokeAsync(() =>
             {
+                if (_bridgeClient != client) return;
                 CaptureFloorButton.IsEnabled = true;
                 CaptureCenterButton.IsEnabled = true;
                 RecenterButton.IsEnabled = true;
             });
         };
-        _bridgeClient.Disconnected += exception => Dispatcher.InvokeAsync(() =>
+        client.Disconnected += exception => Dispatcher.InvokeAsync(() =>
         {
-            _sharedMemory.SetConnected(false);
+            if (_bridgeClient != client) return;
+            _latestHeadsetPose = null;
             PacketStreamText.Text = $"Packet stream disconnected: {exception.Message}";
         });
-        await _bridgeClient.ConnectAsync(29752, _lifetime.Token);
+        await client.ConnectAsync(29752, _lifetime.Token);
     }
 
     private async Task EnsureCompanionAvailableAsync(string endpoint)
@@ -544,15 +555,10 @@ public partial class MainWindow : Window
             _settings.RoomProfile.EyeHeightMeters = eyeHeight;
             _settings.RoomProfile.FloorHeightOffsetMeters = floorOffset;
             _settings.RoomProfile.ModifiedAt = DateTimeOffset.UtcNow;
-            _sharedMemory.PublishRoomProfile(_settings.RoomProfile);
             await _settingsStore.SaveAsync(_settings, _lifetime.Token);
-            if (_adb is not null && !string.IsNullOrWhiteSpace(_connectedEndpoint))
-            {
-                await _adb.UpdateAirlinkRoomProfileAsync(
-                    _connectedEndpoint, _settings.RoomProfile, _lifetime.Token);
-            }
+            _sharedMemory.PublishRoomProfile(_settings.RoomProfile);
             RoomSaveStatusText.Text = $"Saved {DateTime.Now:t}";
-            AppendActivity($"Saved and applied room profile '{_settings.RoomProfile.DisplayName}'.");
+            AppendActivity($"Saved room profile '{_settings.RoomProfile.DisplayName}' for the Windows OpenXR bridge.");
         }
         catch (Exception exception)
         {
@@ -599,9 +605,9 @@ public partial class MainWindow : Window
     {
         var pose = _latestHeadsetPose
             ?? throw new InvalidOperationException("No Lighthouse headset pose has arrived yet.");
-        if (DateTimeOffset.Now - pose.ReceivedAt > TimeSpan.FromSeconds(2))
+        if (pose.CaptureQpc <= 0 || Stopwatch.GetElapsedTime(pose.CaptureQpc) > TimeSpan.FromMilliseconds(250))
             throw new InvalidOperationException("The headset pose is stale. Check Lighthouse visibility and try again.");
-        return pose;
+        return RoomPoseTransform.FromLighthouseCoordinates(pose);
     }
 
     private void DecreaseFloorClicked(object sender, RoutedEventArgs e) => AdjustFloor(-0.01);
@@ -682,8 +688,9 @@ public partial class MainWindow : Window
     }
 
     private static bool TryReadDouble(string text, out double value) =>
-        double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ||
-        double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        (double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ||
+         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value)) &&
+        double.IsFinite(value);
 
     private static string FormatVector(IReadOnlyList<double> values) =>
         values.Count >= 3

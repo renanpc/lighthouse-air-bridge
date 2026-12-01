@@ -2,6 +2,9 @@ using PimaxBridge.Desktop.Services;
 using PimaxBridge.Desktop.Models;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 
 var failures = new List<string>();
 
@@ -80,11 +83,69 @@ var transformedPose = RoomPoseTransform.Apply(parsedPose, new RoomProfile
 Check(Math.Abs(transformedPose.X - 1.0) < 1e-9 && Math.Abs(transformedPose.Y - 2.5) < 1e-9 &&
       Math.Abs(transformedPose.Z) < 1e-9, "room center, yaw, and floor transform");
 
+var captured = RoomPoseTransform.FromLighthouseCoordinates(parsedPose with
+{
+    X = 0.3, Y = -0.5, Z = 1.7, Qw = Math.Sqrt(0.5), Qx = Math.Sqrt(0.5)
+});
+var capturedForward = RoomPoseTransform.ForwardFromPose(captured);
+Check(captured.X == 0.3 && captured.Y == 1.7 && captured.Z == 0.5 &&
+      Math.Abs(capturedForward[2] + 1) < 1e-9,
+    "room capture converts Lighthouse height, center and orientation to Y-up");
+
+// Exercise the real packet reader over loopback, including the clock request and
+// a pose delayed in transport rather than merely delayed in the Android queue.
+var listener = new TcpListener(IPAddress.Loopback, 0);
+listener.Start();
+try
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    await using var packetClient = new BridgePacketClient();
+    var firstPose = new TaskCompletionSource<TrackedPose>(TaskCreationOptions.RunContinuationsAsynchronously);
+    packetClient.PoseReceived += pose => firstPose.TrySetResult(pose);
+    packetClient.Disconnected += error => firstPose.TrySetException(error);
+    await packetClient.ConnectAsync(((IPEndPoint)listener.LocalEndpoint).Port, deadline.Token);
+    using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+    peer.NoDelay = true;
+    await using var stream = peer.GetStream();
+    const long androidNow = 50_000_000_000;
+    async Task SendFrame(byte type, long captureNanos, byte[] payload)
+    {
+        var frame = new byte[22 + payload.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(frame, 0x504C4842);
+        frame[4] = 1;
+        frame[5] = type;
+        frame[6] = 3;
+        BinaryPrimitives.WriteInt64BigEndian(frame.AsSpan(12), captureNanos);
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(20), (ushort)payload.Length);
+        payload.CopyTo(frame, 22);
+        await stream.WriteAsync(frame, deadline.Token);
+    }
+
+    await SendFrame(1, androidNow, Encoding.UTF8.GetBytes("""{"clockSync":true}"""));
+    var probe = new byte[8];
+    await stream.ReadExactlyAsync(probe, deadline.Token);
+    await SendFrame(5, androidNow, probe);
+    await SendFrame(3, androidNow - 1_000_000_000, posePayload);
+    await SendFrame(3, androidNow, posePayload);
+    var fresh = await firstPose.Task.WaitAsync(deadline.Token);
+    Check(fresh.ReceivedMonotonicNanos == androidNow && fresh.CaptureQpc > 0,
+        "clock probe maps fresh capture and discards buffered old pose");
+}
+finally
+{
+    listener.Stop();
+}
+
 var mappingName = $@"Local\PimaxLighthouseAirBridge.test.{Guid.NewGuid():N}";
 using (var publisher = new BridgeSharedMemoryPublisher(mappingName))
 {
     publisher.SetConnected(true);
     publisher.PublishPose(parsedPose with { Device = TrackedDevice.LeftController });
+    var unsynced = BridgeSharedMemoryPublisher.ReadStableSnapshot(mappingName);
+    Check(BinaryPrimitives.ReadUInt32LittleEndian(unsynced.AsSpan(64)) == 0,
+        "shared snapshot rejects poses without a mapped capture time");
+    var captureQpc = Stopwatch.GetTimestamp() - Stopwatch.Frequency / 10;
+    publisher.PublishPose(parsedPose with { Device = TrackedDevice.LeftController, CaptureQpc = captureQpc });
     publisher.PublishRoomProfile(new RoomProfile
     {
         CenterMeters = [4.0, 5.0, 6.0],
@@ -102,11 +163,18 @@ using (var publisher = new BridgeSharedMemoryPublisher(mappingName))
         "shared snapshot enabled and connected flags");
     Check((BinaryPrimitives.ReadUInt32LittleEndian(snapshot.AsSpan(64)) & 1U) == 1U &&
           Math.Abs(BitConverter.ToDouble(snapshot, 96) - 1.0) < 1e-9 &&
-          BinaryPrimitives.ReadInt64LittleEndian(snapshot.AsSpan(88)) <= Stopwatch.GetTimestamp(),
+          BinaryPrimitives.ReadInt64LittleEndian(snapshot.AsSpan(88)) == captureQpc,
         "shared snapshot controller pose and freshness clock");
     Check(Math.Abs(BitConverter.ToDouble(snapshot, 328) - 4.0) < 1e-9 &&
           Math.Abs(BitConverter.ToDouble(snapshot, 376) - 0.25) < 1e-9,
         "shared snapshot room profile");
+    publisher.SetConnected(false);
+    publisher.SetConnected(true);
+    var reconnected = BridgeSharedMemoryPublisher.ReadStableSnapshot(mappingName);
+    Check(BinaryPrimitives.ReadUInt32LittleEndian(reconnected.AsSpan(64)) == 0 &&
+          BinaryPrimitives.ReadInt64LittleEndian(reconnected.AsSpan(32)) !=
+              BinaryPrimitives.ReadInt64LittleEndian(snapshot.AsSpan(32)),
+        "reconnect clears previous poses and starts a new alignment epoch");
 }
 
 if (args.Length == 3)

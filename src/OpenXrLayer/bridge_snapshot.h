@@ -9,9 +9,9 @@
 
 namespace pimax_lighthouse_layer {
 
-constexpr wchar_t kBridgeMappingName[] = L"Local\\PimaxLighthouseAirBridge.v1";
+constexpr wchar_t kBridgeMappingName[] = L"Local\\PimaxLighthouseAirBridge.v2";
 constexpr uint32_t kBridgeMagic = 0x504C4842;
-constexpr uint16_t kBridgeVersion = 1;
+constexpr uint16_t kBridgeVersion = 2;
 constexpr uint32_t kSnapshotEnabled = 1U << 0;
 constexpr uint32_t kStreamConnected = 1U << 1;
 constexpr uint32_t kPoseValid = 1U << 0;
@@ -21,7 +21,7 @@ struct BridgePoseRecord {
     uint32_t source{};
     int64_t lighthouse_timecode{};
     int64_t android_monotonic_nanos{};
-    int64_t pc_qpc{};
+    int64_t pc_qpc{};  // Conservative capture time mapped to the PC clock.
     double x{};
     double y{};
     double z{};
@@ -53,7 +53,8 @@ struct BridgeSnapshot {
     uint32_t flags{};
     int64_t write_qpc{};
     int64_t qpc_frequency{};
-    uint8_t header_reserved[32]{};
+    int64_t stream_epoch{};
+    uint8_t header_reserved[24]{};
     BridgePoseRecord left{};
     BridgePoseRecord right{};
     BridgePoseRecord headset{};
@@ -69,6 +70,7 @@ static_assert(sizeof(BridgeInputRecord) == 160);
 static_assert(sizeof(BridgeSnapshot) == 768);
 static_assert(offsetof(BridgeSnapshot, sequence) == 8);
 static_assert(offsetof(BridgeSnapshot, flags) == 12);
+static_assert(offsetof(BridgeSnapshot, stream_epoch) == 32);
 static_assert(offsetof(BridgeSnapshot, left) == 64);
 static_assert(offsetof(BridgeSnapshot, right) == 152);
 static_assert(offsetof(BridgeSnapshot, headset) == 240);

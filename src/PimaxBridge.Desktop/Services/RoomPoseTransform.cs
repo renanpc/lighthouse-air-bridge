@@ -4,6 +4,15 @@ namespace PimaxBridge.Desktop.Services;
 
 public static class RoomPoseTransform
 {
+    public static TrackedPose FromLighthouseCoordinates(TrackedPose pose)
+    {
+        // Rotate the tracking world by -90 degrees about X to match OpenXR.
+        const double halfSqrtTwo = 0.7071067811865475244;
+        MultiplyQuaternion(halfSqrtTwo, -halfSqrtTwo, 0, 0, pose.Qw, pose.Qx, pose.Qy, pose.Qz,
+            out var qw, out var qx, out var qy, out var qz);
+        return pose with { Y = pose.Z, Z = -pose.Y, Qw = qw, Qx = qx, Qy = qy, Qz = qz };
+    }
+
     public static TrackedPose Apply(TrackedPose pose, RoomProfile profile)
     {
         var center = ValidVector(profile.CenterMeters, [0.0, 0.0, 0.0]);

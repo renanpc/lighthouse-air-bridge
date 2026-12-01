@@ -5,4 +5,6 @@ $desktopProject = Join-Path $repoRoot 'src\PimaxBridge.Desktop\PimaxBridge.Deskt
 $smokeProject = Join-Path $repoRoot 'tests\PimaxBridge.Desktop.SmokeTests\PimaxBridge.Desktop.SmokeTests.csproj'
 
 dotnet build $desktopProject --configuration Release
+if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
 dotnet run --project $smokeProject --configuration Release
+if ($LASTEXITCODE -ne 0) { throw 'Desktop smoke tests failed.' }

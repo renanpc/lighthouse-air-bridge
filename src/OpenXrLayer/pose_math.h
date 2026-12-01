@@ -54,46 +54,57 @@ inline RigidPose bridge_pose(const BridgePoseRecord& source) {
     return {{source.x, source.y, source.z}, {source.qw, source.qx, source.qy, source.qz}};
 }
 
+inline RigidPose rigid_pose(const XrPosef& source) {
+    return {{source.position.x, source.position.y, source.position.z},
+        {source.orientation.w, source.orientation.x, source.orientation.y, source.orientation.z}};
+}
+
+inline RigidPose compose(const RigidPose& parent, const RigidPose& child) {
+    RigidPose result{};
+    rotate_vector(parent.orientation, child.position, result.position);
+    for (int axis = 0; axis < 3; ++axis) result.position[axis] += parent.position[axis];
+    multiply_quaternion(parent.orientation, child.orientation, result.orientation);
+    return result;
+}
+
+inline RigidPose inverse(const RigidPose& pose) {
+    RigidPose result{{}, {pose.orientation[0], -pose.orientation[1],
+        -pose.orientation[2], -pose.orientation[3]}};
+    const double position[] = {-pose.position[0], -pose.position[1], -pose.position[2]};
+    rotate_vector(result.orientation, position, result.position);
+    return result;
+}
+
 inline void z_up_to_y_up(RigidPose& pose) {
     constexpr double basis[4] = {0.7071067811865475244, -0.7071067811865475244, 0.0, 0.0};
     rotate_vector(basis, pose.position, pose.position);
     multiply_quaternion(basis, pose.orientation, pose.orientation);
 }
 
-inline bool align_controller_pose(
-        const BridgePoseRecord& lighthouse_hmd,
-        const XrPosef& native_hmd,
-        const BridgePoseRecord& lighthouse_controller,
-        RigidPose& output) {
-    RigidPose lh_hmd = bridge_pose(lighthouse_hmd);
-    RigidPose controller = bridge_pose(lighthouse_controller);
-    RigidPose native{
-        {native_hmd.position.x, native_hmd.position.y, native_hmd.position.z},
-        {native_hmd.orientation.w, native_hmd.orientation.x,
-            native_hmd.orientation.y, native_hmd.orientation.z}
-    };
-    if (!normalize_pose(lh_hmd) || !normalize_pose(controller) || !normalize_pose(native)) return false;
-    z_up_to_y_up(lh_hmd);
-    z_up_to_y_up(controller);
+inline bool stayed_still(const RigidPose& initial, const RigidPose& current) {
+    double distance_squared{};
+    double dot{};
+    for (int axis = 0; axis < 3; ++axis) {
+        const double difference = initial.position[axis] - current.position[axis];
+        distance_squared += difference * difference;
+    }
+    for (int i = 0; i < 4; ++i) dot += initial.orientation[i] * current.orientation[i];
+    // At most a centimetre of translation and approximately 1.5 degrees of rotation.
+    return distance_squared <= 0.0001 && std::abs(dot) >= 0.999914;
+}
 
-    const double inverse_lh[4] = {
-        lh_hmd.orientation[0], -lh_hmd.orientation[1],
-        -lh_hmd.orientation[2], -lh_hmd.orientation[3]
-    };
-    double alignment[4]{};
-    multiply_quaternion(native.orientation, inverse_lh, alignment);
-    double rotated_hmd[3]{};
-    rotate_vector(alignment, lh_hmd.position, rotated_hmd);
-    const double translation[3] = {
-        native.position[0] - rotated_hmd[0],
-        native.position[1] - rotated_hmd[1],
-        native.position[2] - rotated_hmd[2]
-    };
-
-    rotate_vector(alignment, controller.position, output.position);
-    for (int index = 0; index < 3; ++index) output.position[index] += translation[index];
-    multiply_quaternion(alignment, controller.orientation, output.orientation);
-    return normalize_pose(output);
+inline bool apply_room_profile(const BridgeRoomProfile& room, RigidPose& pose) {
+    if (!std::isfinite(room.center[0]) || !std::isfinite(room.center[2]) ||
+            !std::isfinite(room.forward[0]) || !std::isfinite(room.forward[2]) ||
+            !std::isfinite(room.floor_offset)) return false;
+    const double yaw = std::hypot(room.forward[0], room.forward[2]) > 1e-6
+        ? std::atan2(room.forward[0], -room.forward[2]) : 0.0;
+    const RigidPose rotation{{}, {std::cos(yaw / 2), 0.0, std::sin(yaw / 2), 0.0}};
+    pose.position[0] -= room.center[0];
+    pose.position[1] += room.floor_offset;
+    pose.position[2] -= room.center[2];
+    pose = compose(rotation, pose);
+    return normalize_pose(pose);
 }
 
 inline XrPosef xr_pose(const RigidPose& pose) {

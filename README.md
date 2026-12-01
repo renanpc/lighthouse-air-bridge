@@ -99,6 +99,7 @@ There is no validated install-and-play flow or production release. Read the curr
 - Keep Android ADB RSA authentication enabled. Use wireless ADB on a trusted private network; do not expose port 5555 to the internet.
 - The vendor Lighthouse route can interrupt standalone streaming. Do not toggle Pimax's global Lighthouse mode during Airlink use.
 - Companion `0.5.4-test6` records when route restoration is required. Stop must confirm `enableLightHouse(false)` and a normal faceplate route before returning to normal use.
+- Use companion `0.5.5-test7` or later with the current desktop and OpenXR builds. This companion adds the clock probes used to reject delayed tracking and aborts route preparation if it cannot save recovery state.
 - Windows OpenXR activation is for bounded, supervised tests with restoration afterward. Do not install the experimental layer globally as a normal gaming setup.
 - Preserve calibration and USB permissions. Sleep, battery reboots and receiver re-enumeration still need broader reliability testing.
 

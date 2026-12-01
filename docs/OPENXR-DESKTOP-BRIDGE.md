@@ -21,19 +21,24 @@ PC applications. Local binary evidence names its underlying calls:
 1. The existing desktop process receives Lighthouse HMD, left/right controller
    poses and Index input from the companion over the authenticated ADB-forwarded
    connection.
-2. It publishes a versioned, fixed-size snapshot to a local Windows shared-memory
-   block. Use an atomic sequence counter, hardware timestamps, monotonic receive
-   timestamps, connection flags and one pose/input record per source. Never block
-   an OpenXR application thread on ADB or a socket.
+2. The companion and desktop exchange monotonic clock probes over the packet
+   connection. The desktop uses a conservative estimate of capture time and
+   discards stale poses, including poses buffered in ADB or TCP. The version 2
+   shared snapshot stores that capture time and a stream epoch for reconnects.
+   The OpenXR layer reads the snapshot independently of ADB and the socket.
 3. A 64-bit OpenXR API layer reads only this shared-memory snapshot. It tracks
    OpenXR instances, sessions, paths, actions and spaces. It calls the next layer
    or runtime first and preserves native results unless bridge data is enabled,
    fresh and fully identified.
-4. Pose interception maps only left/right pose action spaces. It observes the
-   Pimax VIEW pose relative to the application's base space and pairs it with the
-   companion's Lighthouse HMD pose to establish a fixed rigid transform. It then
-   supplies Index grip/aim poses in that same base space. HMD output remains
-   native during the controller milestone.
+4. Pose interception maps left/right pose actions so applications can query
+   each hand, including actions created with both subaction paths. For a
+   stationary application reference space, it establishes one rigid transform
+   from a short window of fresh, nearby samples while both headset poses stay
+   still. It keeps that transform until the stream reconnects, the base space
+   is destroyed, or the runtime announces a tracking-origin change. When
+   alignment is pending, hold the headset still briefly. The layer applies the
+   room profile in Lighthouse Y-up coordinates and composes the application's
+   action-space offset. Headset rendering continues to use native tracking.
 5. Input interception maps verified OpenXR actions to Index buttons/axes and
    preserves inactive/unmapped actions. Haptics are forwarded from OpenXR to the
    desktop service, then to the companion only after pose and button handling are
@@ -73,9 +78,9 @@ PC applications. Local binary evidence names its underlying calls:
    Pimax's
    six controller spaces omit subaction paths; their action names identify three
    left and three right grip/aim/palm spaces.
-5. Controller pose alignment using paired native-view/Lighthouse-HMD samples.
-   **Implemented behind an opt-in process environment switch and tested with
-   deterministic poses; not visually exercised.**
+5. Controller pose alignment using a fixed transform from a stationary
+   sampling window. **Implemented behind opt-in bridge mode and covered by
+   deterministic tests. Headset validation is pending.**
 6. Left/right grip and aim validation, tracking loss and reconnection behavior.
 7. Trigger, grip, joystick, menu, touches and release semantics.
 8. Desktop UI controls for activation, status, center, floor and forward; then
@@ -101,6 +106,13 @@ does not modify the saved user environment or create a machine-wide registry
 entry.
 
 ## Limits
+
+Build and install companion `0.5.5-test7` or later and rebuild both Windows
+components together. The desktop requires clock probe support and the layer
+requires the version 2 snapshot. Room profiles captured by older desktop
+builds may contain incorrect axes. Recapture center, forward and floor with
+the updated desktop app. These settings adjust bridged controllers relative
+to native headset tracking.
 
 This path affects Windows OpenXR applications that load the layer. It does not
 by itself change headset-local menus, SteamVR applications, Pimax's non-OpenXR

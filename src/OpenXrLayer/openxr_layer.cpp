@@ -2,6 +2,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_loader_negotiation.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +29,7 @@ enum class HandRole : uint32_t { None = 0, Left = 1, Right = 2 };
 struct Dispatch {
     PFN_xrGetInstanceProcAddr get_instance_proc_addr{};
     PFN_xrDestroyInstance destroy_instance{};
+    PFN_xrPollEvent poll_event{};
     PFN_xrCreateActionSet create_action_set{};
     PFN_xrDestroyActionSet destroy_action_set{};
     PFN_xrCreateAction create_action{};
@@ -54,6 +56,7 @@ struct NativeViewSample {
 struct SessionRecord {
     XrInstance instance{XR_NULL_HANDLE};
     NativeViewSample native_view{};
+    XrTime alignment_valid_from{};
 };
 
 struct SpaceRecord {
@@ -62,6 +65,7 @@ struct SpaceRecord {
     bool action_space{};
     HandRole hand{HandRole::None};
     XrReferenceSpaceType reference_type{XR_REFERENCE_SPACE_TYPE_MAX_ENUM};
+    XrPosef offset{{0, 0, 0, 1}, {0, 0, 0}};
 };
 
 struct ActionRecord {
@@ -71,6 +75,27 @@ struct ActionRecord {
     HandRole hand{HandRole::None};
     std::string name;
     std::string localized_name;
+    XrPath left_path{XR_NULL_PATH};
+    XrPath right_path{XR_NULL_PATH};
+    uint32_t subaction_count{};
+
+    HandRole hand_for(XrPath path) const {
+        if (path == XR_NULL_PATH) return hand;
+        if (path == left_path) return HandRole::Left;
+        if (path == right_path) return HandRole::Right;
+        return HandRole::None;
+    }
+};
+
+struct AlignmentRecord {
+    int64_t stream_epoch{};
+    int64_t first_view_qpc{};
+    int64_t last_view_qpc{};
+    int64_t last_lighthouse_nanos{};
+    RigidPose first_native{};
+    RigidPose first_lighthouse{};
+    RigidPose base_from_lighthouse{};
+    bool ready{};
 };
 
 std::mutex g_mutex;
@@ -80,6 +105,7 @@ std::unordered_map<XrActionSet, XrInstance> g_action_sets;
 std::unordered_map<XrAction, ActionRecord> g_actions;
 std::unordered_map<XrSession, SessionRecord> g_sessions;
 std::unordered_map<XrSpace, SpaceRecord> g_spaces;
+std::unordered_map<XrSpace, AlignmentRecord> g_alignments;
 BridgeSnapshotReader g_snapshot_reader;
 LayerControlReader g_control_reader;
 std::atomic<uint32_t> g_offset_applications{};
@@ -125,13 +151,6 @@ bool lookup_action_set(XrActionSet action_set, XrInstance& instance, Dispatch& d
     instance = set_found->second;
     dispatch = instance_found->second;
     return true;
-}
-
-HandRole lookup_action_hand(XrAction action, XrInstance instance) {
-    std::lock_guard lock(g_mutex);
-    const auto found = g_actions.find(action);
-    return found != g_actions.end() && found->second.instance == instance
-        ? found->second.hand : HandRole::None;
 }
 
 bool lookup_action(XrAction action, XrInstance instance, ActionRecord& record) {
@@ -199,11 +218,71 @@ bool midpoint_view_pose(const XrView* views, uint32_t count, XrPosef& output) {
     return true;
 }
 
-bool native_view_is_fresh(const NativeViewSample& sample, XrSpace base_space, int64_t now_qpc) {
-    LARGE_INTEGER frequency{};
-    return sample.valid && sample.base_space == base_space && sample.pc_qpc > 0 &&
-        now_qpc >= sample.pc_qpc && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 &&
-        now_qpc - sample.pc_qpc <= frequency.QuadPart / 4;
+bool static_reference_space(const SpaceRecord& record) {
+    return !record.action_space &&
+        (record.reference_type == XR_REFERENCE_SPACE_TYPE_LOCAL ||
+         record.reference_type == XR_REFERENCE_SPACE_TYPE_STAGE ||
+         record.reference_type == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
+}
+
+bool update_alignment(AlignmentRecord& alignment, const BridgeSnapshot& snapshot,
+        const NativeViewSample& view, XrSpace base, XrTime locate_time,
+        XrTime valid_from, int64_t now_qpc) {
+    if (alignment.stream_epoch != snapshot.stream_epoch) {
+        alignment = {};
+        alignment.stream_epoch = snapshot.stream_epoch;
+    }
+    if (!pose_is_fresh(snapshot, snapshot.headset, now_qpc) || locate_time < valid_from)
+        return false;
+    if (alignment.ready) return true;
+
+    // Display poses are predicted. Use a short stationary window instead of
+    // treating the application display time as an Android acquisition time.
+    constexpr XrDuration max_display_skew = 30'000'000;  // 30 ms
+    const int64_t window = snapshot.qpc_frequency / 8;
+    const int64_t max_pair_skew = snapshot.qpc_frequency / 10;
+    if (!view.valid || view.base_space != base || view.display_time <= 0 ||
+            view.display_time < valid_from || locate_time <= 0 ||
+            std::abs(locate_time - view.display_time) > max_display_skew ||
+            view.pc_qpc <= 0 || view.pc_qpc > now_qpc || now_qpc - view.pc_qpc > max_pair_skew ||
+            std::abs(view.pc_qpc - snapshot.headset.pc_qpc) > max_pair_skew)
+        return false;
+    if (view.pc_qpc <= alignment.last_view_qpc ||
+            snapshot.headset.android_monotonic_nanos <= alignment.last_lighthouse_nanos)
+        return false;
+
+    auto native = rigid_pose(view.pose);
+    auto lighthouse = bridge_pose(snapshot.headset);
+    if (!normalize_pose(native) || !normalize_pose(lighthouse)) return false;
+    z_up_to_y_up(lighthouse);
+    if (alignment.first_view_qpc == 0 || view.pc_qpc - alignment.last_view_qpc > max_pair_skew ||
+            !stayed_still(alignment.first_native, native) ||
+            !stayed_still(alignment.first_lighthouse, lighthouse)) {
+        alignment.first_view_qpc = view.pc_qpc;
+        alignment.first_native = native;
+        alignment.first_lighthouse = lighthouse;
+    }
+    alignment.last_view_qpc = view.pc_qpc;
+    alignment.last_lighthouse_nanos = snapshot.headset.android_monotonic_nanos;
+    if (view.pc_qpc - alignment.first_view_qpc < window) return false;
+
+    alignment.base_from_lighthouse = compose(native, inverse(lighthouse));
+    alignment.ready = true;
+    return true;
+}
+
+bool get_alignment(XrSession session, XrSpace base, XrTime time,
+        const BridgeSnapshot& snapshot, int64_t now_qpc, RigidPose& transform) {
+    std::lock_guard lock(g_mutex);
+    const auto owner = g_sessions.find(session);
+    const auto space = g_spaces.find(base);
+    if (owner == g_sessions.end() || space == g_spaces.end() ||
+            space->second.session != session || !static_reference_space(space->second)) return false;
+    auto& alignment = g_alignments[base];
+    if (!update_alignment(alignment, snapshot, owner->second.native_view, base, time,
+            owner->second.alignment_valid_from, now_qpc)) return false;
+    transform = alignment.base_from_lighthouse;
+    return true;
 }
 
 void store_native_view_sample(
@@ -331,15 +410,20 @@ void clear_native_velocity(XrSpaceLocation& location) {
 
 bool apply_bridge_snapshot(
         const BridgeSnapshot& snapshot, const SpaceRecord& record,
-        int64_t now_qpc, const XrPosef& native_hmd, XrSpaceLocation& location) {
+        int64_t now_qpc, const RigidPose& base_from_lighthouse, XrSpaceLocation& location) {
     const BridgePoseRecord* controller = record.hand == HandRole::Left
         ? &snapshot.left : record.hand == HandRole::Right ? &snapshot.right : nullptr;
     if (!controller || !pose_is_fresh(snapshot, snapshot.headset, now_qpc) ||
             !pose_is_fresh(snapshot, *controller, now_qpc)) {
         return false;
     }
-    RigidPose aligned{};
-    if (!align_controller_pose(snapshot.headset, native_hmd, *controller, aligned)) return false;
+    auto pose = bridge_pose(*controller);
+    auto offset = rigid_pose(record.offset);
+    if (!normalize_pose(pose) || !normalize_pose(offset)) return false;
+    z_up_to_y_up(pose);
+    if (!apply_room_profile(snapshot.room, pose)) return false;
+    auto aligned = compose(compose(base_from_lighthouse, pose), offset);
+    if (!normalize_pose(aligned)) return false;
     location.pose = xr_pose(aligned);
     clear_native_velocity(location);
     location.locationFlags |= XR_SPACE_LOCATION_POSITION_VALID_BIT |
@@ -371,7 +455,10 @@ bool activate_bridge_pose_action(
 
 void clear_instance_locked(XrInstance instance) {
     for (auto it = g_spaces.begin(); it != g_spaces.end();) {
-        if (it->second.instance == instance) it = g_spaces.erase(it);
+        if (it->second.instance == instance) {
+            g_alignments.erase(it->first);
+            it = g_spaces.erase(it);
+        }
         else ++it;
     }
     for (auto it = g_sessions.begin(); it != g_sessions.end();) {
@@ -393,6 +480,7 @@ void clear_instance_locked(XrInstance instance) {
 void reset_for_tests() {
     std::lock_guard lock(g_mutex);
     g_spaces.clear();
+    g_alignments.clear();
     g_sessions.clear();
     g_actions.clear();
     g_action_sets.clear();
@@ -425,6 +513,28 @@ XRAPI_ATTR XrResult XRAPI_CALL xrDestroyInstance(XrInstance instance) {
     if (XR_SUCCEEDED(result)) {
         std::lock_guard lock(g_mutex);
         clear_instance_locked(instance);
+    }
+    return result;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL xrPollEvent(XrInstance instance, XrEventDataBuffer* event_data) {
+    using namespace pimax_lighthouse_layer;
+    Dispatch dispatch;
+    if (!lookup_instance(instance, dispatch)) return XR_ERROR_HANDLE_INVALID;
+    const XrResult result = dispatch.poll_event(instance, event_data);
+    if (result == XR_SUCCESS && event_data &&
+            event_data->type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+        const auto& change = *reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(event_data);
+        std::lock_guard lock(g_mutex);
+        const auto session = g_sessions.find(change.session);
+        if (session != g_sessions.end() && session->second.instance == instance) {
+            session->second.native_view.valid = false;
+            session->second.alignment_valid_from =
+                (std::max)(session->second.alignment_valid_from, change.changeTime);
+            for (const auto& [space, record] : g_spaces) {
+                if (record.session == change.session) g_alignments.erase(space);
+            }
+        }
     }
     return result;
 }
@@ -466,20 +576,27 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateAction(
     Dispatch dispatch;
     if (!lookup_action_set(action_set, instance, dispatch)) return XR_ERROR_HANDLE_INVALID;
     const XrResult result = dispatch.create_action(action_set, create_info, action);
-    HandRole hand = HandRole::None;
+    ActionRecord record{};
+    record.instance = instance;
+    record.action_set = action_set;
     if (XR_SUCCEEDED(result) && action && *action) {
-        if (create_info && create_info->countSubactionPaths == 1 && create_info->subactionPaths) {
-            hand = resolve_hand(dispatch, instance, create_info->subactionPaths[0]);
-        }
-        if (hand == HandRole::None && create_info &&
-                create_info->actionType == XR_ACTION_TYPE_POSE_INPUT) {
-            hand = infer_hand_from_action_name(create_info->actionName);
+        if (create_info) {
+            record.type = create_info->actionType;
+            record.name = create_info->actionName;
+            record.localized_name = create_info->localizedActionName;
+            record.subaction_count = create_info->countSubactionPaths;
+            for (uint32_t index = 0; create_info->subactionPaths && index < record.subaction_count; ++index) {
+                const XrPath path = create_info->subactionPaths[index];
+                const HandRole role = resolve_hand(dispatch, instance, path);
+                if (role == HandRole::Left) record.left_path = path;
+                if (role == HandRole::Right) record.right_path = path;
+                if (record.subaction_count == 1) record.hand = role;
+            }
+            if (record.subaction_count == 0 && record.type == XR_ACTION_TYPE_POSE_INPUT)
+                record.hand = infer_hand_from_action_name(record.name);
         }
         std::lock_guard lock(g_mutex);
-        g_actions[*action] = {instance, action_set,
-            create_info ? create_info->actionType : XR_ACTION_TYPE_BOOLEAN_INPUT, hand,
-            create_info ? create_info->actionName : "",
-            create_info ? create_info->localizedActionName : ""};
+        g_actions[*action] = record;
     }
     if (XR_SUCCEEDED(result) && action && *action && create_info) {
         std::string subactions;
@@ -492,7 +609,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateAction(
         log_event("action name=" + std::string(create_info->actionName) +
             " localized=" + create_info->localizedActionName +
             " type=" + std::to_string(static_cast<int>(create_info->actionType)) +
-            " subactions=" + subactions + " hand=" + hand_name(hand));
+            " subactions=" + subactions + " hand=" + hand_name(record.hand));
     }
     return result;
 }
@@ -538,7 +655,10 @@ XRAPI_ATTR XrResult XRAPI_CALL xrDestroySession(XrSession session) {
     if (XR_SUCCEEDED(result)) {
         std::lock_guard lock(g_mutex);
         for (auto it = g_spaces.begin(); it != g_spaces.end();) {
-            if (it->second.session == session) it = g_spaces.erase(it);
+            if (it->second.session == session) {
+                g_alignments.erase(it->first);
+                it = g_spaces.erase(it);
+            }
             else ++it;
         }
         g_sessions.erase(session);
@@ -556,7 +676,8 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateReferenceSpace(
     if (XR_SUCCEEDED(result) && space && *space) {
         std::lock_guard lock(g_mutex);
         g_spaces[*space] = {session_record.instance, session, false, HandRole::None,
-            create_info ? create_info->referenceSpaceType : XR_REFERENCE_SPACE_TYPE_MAX_ENUM};
+            create_info ? create_info->referenceSpaceType : XR_REFERENCE_SPACE_TYPE_MAX_ENUM,
+            create_info ? create_info->poseInReferenceSpace : XrPosef{{0, 0, 0, 1}, {0, 0, 0}}};
     }
     return result;
 }
@@ -569,19 +690,16 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateActionSpace(
     if (!lookup_session(session, session_record, dispatch)) return XR_ERROR_HANDLE_INVALID;
     const XrResult result = dispatch.create_action_space(session, create_info, space);
     if (XR_SUCCEEDED(result) && space && *space) {
-        HandRole hand = create_info
-            ? resolve_hand(dispatch, session_record.instance, create_info->subactionPath)
-            : HandRole::None;
-        if (hand == HandRole::None && create_info) {
-            hand = lookup_action_hand(create_info->action, session_record.instance);
-        }
         ActionRecord action_record{};
         const bool have_action = create_info && lookup_action(
             create_info->action, session_record.instance, action_record);
+        const HandRole hand = have_action && action_record.type == XR_ACTION_TYPE_POSE_INPUT
+            ? action_record.hand_for(create_info->subactionPath) : HandRole::None;
         {
             std::lock_guard lock(g_mutex);
             g_spaces[*space] = {session_record.instance, session, true, hand,
-                XR_REFERENCE_SPACE_TYPE_MAX_ENUM};
+                XR_REFERENCE_SPACE_TYPE_MAX_ENUM,
+                create_info ? create_info->poseInActionSpace : XrPosef{{0, 0, 0, 1}, {0, 0, 0}}};
         }
         g_control_reader.record_action_space(static_cast<uint32_t>(hand));
         log_event(std::string("action-space hand=") + hand_name(hand) +
@@ -602,6 +720,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrDestroySpace(XrSpace space) {
     if (XR_SUCCEEDED(result)) {
         std::lock_guard lock(g_mutex);
         g_spaces.erase(space);
+        g_alignments.erase(space);
     }
     return result;
 }
@@ -621,10 +740,15 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateSpace(
     if (XR_SUCCEEDED(result) && location && !record.action_space &&
             record.reference_type == XR_REFERENCE_SPACE_TYPE_VIEW &&
             (location->locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
-            (location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+            (location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+            (location->locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) &&
+            (location->locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT)) {
         LARGE_INTEGER now{};
-        if (QueryPerformanceCounter(&now)) {
-            store_native_view_sample(record.session, base_space, time, location->pose, now.QuadPart);
+        auto view = rigid_pose(location->pose);
+        auto offset = rigid_pose(record.offset);
+        if (normalize_pose(view) && normalize_pose(offset) && QueryPerformanceCounter(&now)) {
+            store_native_view_sample(record.session, base_space, time,
+                xr_pose(compose(view, inverse(offset))), now.QuadPart);
             if (++g_native_view_samples == 1) {
                 log_event("captured native headset pose from application VIEW reference space");
             }
@@ -635,26 +759,22 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateSpace(
         bool bridge_applied = false;
         const bool bridge_requested = bridge_enabled() && record.hand != HandRole::None;
         if (bridge_requested) {
-            SessionRecord session_record;
-            Dispatch session_dispatch;
             BridgeSnapshot snapshot{};
             LARGE_INTEGER now{};
-            if (!lookup_session(record.session, session_record, session_dispatch)) {
-                log_bridge_failure_once(1U << 0, "bridge waiting: session record unavailable");
+            RigidPose alignment{};
+            if (!g_snapshot_reader.try_read(snapshot)) {
+                log_bridge_failure_once(1U << 3, "bridge waiting: desktop snapshot unavailable");
             }
             else if (!QueryPerformanceCounter(&now)) {
                 log_bridge_failure_once(1U << 1, "bridge waiting: performance counter unavailable");
             }
-            else if (!native_view_is_fresh(session_record.native_view, base_space, now.QuadPart)) {
+            else if (!get_alignment(record.session, base_space, time, snapshot, now.QuadPart, alignment)) {
                 log_bridge_failure_once(1U << 2,
-                    "bridge waiting: no fresh application view pose in the controller base space");
-            }
-            else if (!g_snapshot_reader.try_read(snapshot)) {
-                log_bridge_failure_once(1U << 3, "bridge waiting: desktop snapshot unavailable");
+                    "bridge waiting: hold the headset still to align Lighthouse to the application base space");
             }
             else {
                 bridge_applied = apply_bridge_snapshot(
-                    snapshot, record, now.QuadPart, session_record.native_view.pose, *location);
+                    snapshot, record, now.QuadPart, alignment, *location);
                 if (!bridge_applied) {
                     log_bridge_failure_once(1U << 4,
                         "bridge waiting: Lighthouse headset/controller pose is stale or invalid");
@@ -703,7 +823,9 @@ XRAPI_ATTR XrResult XRAPI_CALL xrLocateViews(
     if (XR_SUCCEEDED(result) && view_locate_info && view_state && views && count > 0 &&
             view_capacity_input >= count &&
             (view_state->viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) &&
-            (view_state->viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+            (view_state->viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
+            (view_state->viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT) &&
+            (view_state->viewStateFlags & XR_VIEW_STATE_ORIENTATION_TRACKED_BIT)) {
         XrPosef midpoint{};
         LARGE_INTEGER now{};
         if (midpoint_view_pose(views, count, midpoint) && QueryPerformanceCounter(&now)) {
@@ -729,8 +851,9 @@ XRAPI_ATTR XrResult XRAPI_CALL xrGetActionStatePose(
         ActionRecord action{};
         BridgeSnapshot snapshot{};
         LARGE_INTEGER now{};
-        if (lookup_action(get_info->action, session_record.instance, action) &&
-                QueryPerformanceCounter(&now) && g_snapshot_reader.try_read(snapshot) &&
+        if (!lookup_action(get_info->action, session_record.instance, action)) return result;
+        action.hand = action.hand_for(get_info->subactionPath);
+        if (g_snapshot_reader.try_read(snapshot) && QueryPerformanceCounter(&now) &&
                 activate_bridge_pose_action(snapshot, action, now.QuadPart, *state) &&
                 ++g_pose_activations == 1) {
             log_event(std::string("first Lighthouse pose action activated hand=") + hand_name(action.hand));
@@ -753,6 +876,7 @@ __declspec(dllexport) XRAPI_ATTR XrResult XRAPI_CALL xrGetInstanceProcAddr(
     PIMAX_INTERCEPT(xrGetInstanceProcAddr)
     PIMAX_INTERCEPT(xrCreateApiLayerInstance)
     PIMAX_INTERCEPT(xrDestroyInstance)
+    PIMAX_INTERCEPT(xrPollEvent)
     PIMAX_INTERCEPT(xrCreateActionSet)
     PIMAX_INTERCEPT(xrDestroyActionSet)
     PIMAX_INTERCEPT(xrCreateAction)
@@ -801,6 +925,7 @@ __declspec(dllexport) XRAPI_ATTR XrResult XRAPI_CALL xrCreateApiLayerInstance(
         return XR_ERROR_INITIALIZATION_FAILED; \
     }
     PIMAX_LOAD(xrDestroyInstance, destroy_instance)
+    PIMAX_LOAD(xrPollEvent, poll_event)
     PIMAX_LOAD(xrCreateActionSet, create_action_set)
     PIMAX_LOAD(xrDestroyActionSet, destroy_action_set)
     PIMAX_LOAD(xrCreateAction, create_action)

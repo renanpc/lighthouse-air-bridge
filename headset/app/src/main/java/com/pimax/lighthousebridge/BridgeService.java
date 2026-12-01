@@ -80,7 +80,7 @@ public final class BridgeService extends Service implements UsbHardwareControlle
         }
         if (ACTION_PREPARE_ROUTE.equals(action)) {
             startBridge();
-            prepareLighthouseRoute();
+            if (hardware != null) prepareLighthouseRoute();
             return START_STICKY;
         }
         startBridge();
@@ -143,14 +143,18 @@ public final class BridgeService extends Service implements UsbHardwareControlle
         // Persist before entering the vendor service. If the process dies after the
         // hardware switch but before the reply, the next service run still knows
         // that it must request the inverse operation.
-        setRouteRestoreRequired(true);
+        if (!setRouteRestoreRequired(true)) {
+            routeError = "Lighthouse USB preparation skipped: could not save the restoration marker";
+            onHardwareStatusChanged();
+            return;
+        }
         try {
             routePrepared = PmxHwBridge.enableLighthouse(true);
             if (routePrepared) {
                 routeError = "";
             } else {
-                setRouteRestoreRequired(false);
-                routeError = "Pimax rejected Lighthouse USB preparation";
+                // A failed call does not confirm the prior hardware state.
+                routeError = "Pimax rejected Lighthouse USB preparation; restore the normal route";
             }
             Log.i(TAG, "Cold-boot Lighthouse USB preparation result=" + routePrepared);
         } catch (Exception error) {
@@ -170,8 +174,8 @@ public final class BridgeService extends Service implements UsbHardwareControlle
             boolean restored = PmxHwBridge.enableLighthouse(false);
             if (restored) {
                 routePrepared = false;
-                setRouteRestoreRequired(false);
-                routeError = "";
+                routeError = setRouteRestoreRequired(false)
+                        ? "" : "Normal USB route restored, but the recovery marker could not be cleared";
                 Log.i(TAG, "Normal Pimax USB route restored");
             } else {
                 setRouteRestoreRequired(true);
@@ -189,11 +193,14 @@ public final class BridgeService extends Service implements UsbHardwareControlle
         return getSharedPreferences(ROUTE_PREFERENCES, MODE_PRIVATE);
     }
 
-    private void setRouteRestoreRequired(boolean required) {
-        routeRestoreRequired = required;
+    private boolean setRouteRestoreRequired(boolean required) {
+        if (required) routeRestoreRequired = true;
         if (!routePreferences().edit().putBoolean(ROUTE_RESTORE_REQUIRED, required).commit()) {
             Log.e(TAG, "Could not persist Lighthouse route restoration state");
+            return false;
         }
+        routeRestoreRequired = required;
+        return true;
     }
 
     boolean canPair(String role) {

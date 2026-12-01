@@ -33,7 +33,6 @@ public final class MainActivity extends Activity {
         pairLeftButton.setOnClickListener(view -> send(BridgeService.ACTION_PAIR_LEFT));
         pairRightButton.setOnClickListener(view -> send(BridgeService.ACTION_PAIR_RIGHT));
 
-        processCommand(getIntent());
         refreshStatus();
     }
 
@@ -41,17 +40,7 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        processCommand(intent);
         refreshStatus();
-    }
-
-    private void processCommand(Intent intent) {
-        String command = intent == null ? null : intent.getStringExtra("command");
-        if ("start".equalsIgnoreCase(command)) send(BridgeService.ACTION_START);
-        if ("prepare".equalsIgnoreCase(command)) send(BridgeService.ACTION_PREPARE_ROUTE);
-        if ("stop".equalsIgnoreCase(command)) send(BridgeService.ACTION_STOP);
-        if ("pair-left".equalsIgnoreCase(command)) send(BridgeService.ACTION_PAIR_LEFT);
-        if ("pair-right".equalsIgnoreCase(command)) send(BridgeService.ACTION_PAIR_RIGHT);
     }
 
     private void send(String action) {

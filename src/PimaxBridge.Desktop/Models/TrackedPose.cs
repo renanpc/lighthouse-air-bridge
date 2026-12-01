@@ -19,4 +19,5 @@ public sealed record TrackedPose(
     double Qx,
     double Qy,
     double Qz,
-    DateTimeOffset ReceivedAt);
+    DateTimeOffset ReceivedAt,
+    long CaptureQpc = 0);
